@@ -1,0 +1,382 @@
+package com.requiemsystems.tgwsproxy.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.requiemsystems.tgwsproxy.AppSettings
+import com.requiemsystems.tgwsproxy.BuildConfig
+import com.requiemsystems.tgwsproxy.LogEntry
+import com.requiemsystems.tgwsproxy.R
+import com.requiemsystems.tgwsproxy.SettingsStore
+import com.requiemsystems.tgwsproxy.core.ProxyConstants
+import com.requiemsystems.tgwsproxy.core.ProxyLogger
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
+import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
+import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
+
+private const val UPSTREAM_REPO_URL = "https://github.com/Flowseal/tg-ws-proxy"
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AboutScreen(
+    settingsStore: SettingsStore,
+    bottomContentPadding: PaddingValues
+) {
+    val context = LocalContext.current
+    var showHelpSheet by remember { mutableStateOf(false) }
+
+    val settings by settingsStore.appSettings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val cs = MaterialTheme.colorScheme
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 12.dp, bottom = bottomContentPadding.calculateBottomPadding() + 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Text(
+                text = stringResource(R.string.about_title),
+                style = MaterialTheme.typography.headlineSmall,
+                color = cs.onSurface
+            )
+        }
+
+        // Color-highlighted Material You hero identity card
+        ExpressiveCard(
+            accented = true,
+            containerColor = cs.primaryContainer,
+            contentColor = cs.onPrimaryContainer,
+            borderColor = cs.primary.copy(alpha = 0.30f),
+            contentPadding = PaddingValues(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onPrimaryContainer
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = cs.primary,
+                    contentColor = cs.onPrimary
+                ) {
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.about_hero_desc),
+                style = MaterialTheme.typography.bodyMedium,
+                color = cs.onPrimaryContainer.copy(alpha = 0.88f)
+            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = cs.surface.copy(alpha = 0.45f),
+                contentColor = cs.onPrimaryContainer,
+                border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.18f))
+            ) {
+                Text(
+                    text = "requiemsystems · Core v${ProxyConstants.CORE_UPSTREAM_VERSION}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        // Diagnostics & Help card
+        ExpressiveCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ExpressiveSectionHeader(
+                title = stringResource(R.string.about_actions),
+                icon = Icons.Rounded.Info
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            AboutRow(
+                title = stringResource(R.string.build_report),
+                subtitle = stringResource(R.string.build_report_subtitle),
+                onClick = {
+                    val report = buildDiagnosticReport(
+                        port = settings.port,
+                        poolSize = settings.poolSize,
+                        cfEnabled = settings.cfproxyEnabled,
+                        h2Enabled = settings.cfH2MediaEnabled,
+                        logs = ProxyLogger.logs.value
+                    )
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("TG WS Proxy Report", report))
+                    Toast.makeText(context, context.getString(R.string.report_copied), Toast.LENGTH_SHORT).show()
+                },
+                leading = {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
+            )
+            HorizontalDivider(color = hairlineColor())
+            AboutRow(
+                title = stringResource(R.string.help_title),
+                subtitle = stringResource(R.string.help_subtitle),
+                onClick = { showHelpSheet = true },
+                leading = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
+            )
+        }
+
+        // Credits card (requiemsystems + Flowseal/tg-ws-proxy only)
+        ExpressiveCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ExpressiveSectionHeader(
+                title = stringResource(R.string.about_project),
+                icon = Icons.Rounded.Code
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            AboutRow(
+                title = stringResource(R.string.about_author_label),
+                subtitle = "requiemsystems",
+                onClick = null,
+                leading = {
+                    Icon(
+                        imageVector = Icons.Rounded.Person,
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = false
+            )
+            HorizontalDivider(color = hairlineColor())
+            AboutRow(
+                title = stringResource(R.string.about_core_label),
+                subtitle = stringResource(R.string.about_core_subtitle),
+                onClick = { ExternalLinks.openUrl(context, UPSTREAM_REPO_URL) },
+                leading = {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_github),
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
+            )
+        }
+    }
+
+    if (showHelpSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showHelpSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = cs.surfaceContainerLow,
+            contentColor = cs.onSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.help_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = cs.onSurface
+                )
+                HelpBlock(stringResource(R.string.help_auto_dc_title), stringResource(R.string.help_auto_dc_text))
+                HorizontalDivider(color = hairlineColor())
+                HelpBlock(stringResource(R.string.help_cf_h2_title), stringResource(R.string.help_cf_h2_text))
+                HorizontalDivider(color = hairlineColor())
+                HelpBlock(stringResource(R.string.help_fake_tls_title), stringResource(R.string.help_fake_tls_text))
+                HorizontalDivider(color = hairlineColor())
+                HelpBlock(stringResource(R.string.help_network_title), stringResource(R.string.help_network_text))
+                Spacer(modifier = Modifier.height(4.dp))
+                Button(
+                    onClick = { showHelpSheet = false },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text(stringResource(R.string.understood))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutRow(
+    title: String,
+    subtitle: String,
+    onClick: (() -> Unit)?,
+    leading: @Composable () -> Unit,
+    showArrow: Boolean
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = cs.surfaceContainerHigh,
+            modifier = Modifier.size(34.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                leading()
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = cs.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant
+            )
+        }
+        if (showArrow) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                contentDescription = null,
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HelpBlock(title: String, body: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+private fun buildDiagnosticReport(
+    port: String,
+    poolSize: Int,
+    cfEnabled: Boolean,
+    h2Enabled: Boolean,
+    logs: List<LogEntry>
+): String {
+    val recentErrors = logs.asReversed().filter { it.priority >= 5 }.take(12)
+    val errText = if (recentErrors.isEmpty()) {
+        "none"
+    } else {
+        recentErrors.joinToString("\n") { e ->
+            val lvl = if (e.priority >= 6) "ERR" else "WRN"
+            "- [${e.timestamp} $lvl] ${e.message}${if (e.count > 1) " (x${e.count})" else ""}"
+        }
+    }
+    return buildString {
+        appendLine("TG WS Proxy v${BuildConfig.VERSION_NAME} (Core v${ProxyConstants.CORE_UPSTREAM_VERSION}) by requiemsystems")
+        appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+        appendLine("Config: port=$port pool=$poolSize cf=$cfEnabled h2=$h2Enabled")
+        appendLine("Recent warnings/errors:")
+        append(errText)
+    }
+}

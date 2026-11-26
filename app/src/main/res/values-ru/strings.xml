@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TG WS Proxy</string>
+
+    <!-- Навигация -->
+    <string name="nav_proxy">Прокси</string>
+    <string name="nav_settings">Настройки</string>
+    <string name="nav_logs">Логи</string>
+    <string name="nav_info">Инфо</string>
+
+    <!-- Главный экран -->
+    <string name="status_connected">Работает</string>
+    <string name="status_connecting">Запуск</string>
+    <string name="status_disconnected">Остановлен</string>
+    <string name="action_start">Запустить</string>
+    <string name="action_stop">Остановить</string>
+    <string name="tap_to_start">Локальный MTProto-мост на порту %1$d</string>
+    <string name="tap_to_stop">Слушает %1$s:%2$d</string>
+    <string name="apply_in_telegram">Подключить в Telegram</string>
+    <string name="mode_packages">Приложение</string>
+    <string name="mode_link">Ссылка</string>
+    <string name="check_routes">Проверить маршруты</string>
+    <string name="telemetry_speed">Скорость</string>
+    <string name="telemetry_sessions">Сессии</string>
+    <string name="telemetry_routes">Активные маршруты</string>
+    <string name="telemetry_no_routes">Ожидание трафика Telegram</string>
+    <string name="pool_short">Пул %1$d</string>
+    <string name="direct_mode">Прямой</string>
+    <string name="copied">Скопировано</string>
+    <string name="copy">Копировать</string>
+    <string name="clear">Очистить</string>
+    <string name="share">Поделиться</string>
+
+    <!-- Диагностика маршрутов -->
+    <string name="diagnostics_title">Диагностика маршрутов</string>
+    <string name="diagnostics_subtitle">Доступность и задержка прямых WebSocket и маршрутов Cloudflare в текущей сети</string>
+    <string name="diagnostics_running">Проверка маршрутов</string>
+    <string name="diagnostics_rerun">Повторить</string>
+    <string name="diagnostics_close">Закрыть</string>
+
+    <!-- Батарея -->
+    <string name="battery_opt_title">Работа в фоне</string>
+    <string name="battery_opt_desc">Отключите оптимизацию батареи, чтобы Android не останавливал локальный прокси</string>
+    <string name="battery_opt_action">Разрешить</string>
+    <string name="background_request_failed">Не удалось открыть настройки батареи</string>
+
+    <!-- Настройки -->
+    <string name="settings_title">Настройки</string>
+    <string name="settings_group_network">Сеть и запуск</string>
+    <string name="settings_group_routing">Маршрутизация и Cloudflare</string>
+    <string name="settings_group_masking">Маскировка Fake TLS</string>
+    <string name="settings_group_appearance">Оформление</string>
+
+    <string name="bind_ip_label">Адрес</string>
+    <string name="port_label">Порт</string>
+    <string name="secret_key_label">Секретный ключ (32 hex)</string>
+    <string name="regenerate_secret">Сгенерировать новый ключ</string>
+    <string name="autostart_title">Автозапуск после перезагрузки</string>
+    <string name="autostart_subtitle">Запускать службу прокси при включении телефона</string>
+
+    <string name="dc_auto_routing_title">Авто прямой WS (DC2 / DC4)</string>
+    <string name="dc_auto_routing_subtitle">149.154.167.220 с адаптивным SNI fronting</string>
+    <string name="manual_dc_ips">Таблица DC IP вручную</string>
+    <string name="manual_dc_ips_title">Ручная маршрутизация DC IP</string>
+    <string name="experimental_dc_title">Расширенные DC и медиа-поля</string>
+    <string name="experimental_dc_subtitle">Показать DC5, DC203 и отдельные адреса для медиа</string>
+    <string name="ws_pool_title">Размер пула WS</string>
+    <string name="ws_pool_subtitle">Прогретых сокетов на DC (0 отключает прямой пул)</string>
+
+    <string name="cf_fallback_title">Cloudflare Fallback</string>
+    <string name="cf_fallback_subtitle">Резервный маршрут через домены Cloudflare</string>
+    <string name="cf_h2_media_title">Cloudflare HTTP/2 для медиа</string>
+    <string name="cf_h2_media_subtitle">Мультиплексирование фото и видео по /api с поллингом ACK</string>
+    <string name="disable_secure_title">Только порт 80 HTTP (--no-secure)</string>
+    <string name="disable_secure_subtitle">Авто-переключение 443 / 80 при таймауте уже встроено</string>
+    <string name="custom_cf_domain_title">Свои домены Cloudflare</string>
+    <string name="custom_cf_domain_hint">Через пробел или запятую</string>
+    <string name="cf_worker_domains_label">Домены CF Worker (опционально)</string>
+    <string name="cf_worker_domains_hint">worker.example.workers.dev</string>
+
+    <string name="fake_tls_domain_label">Домен маскировки SNI (ee-секрет)</string>
+    <string name="fake_tls_domain_hint">Пусто для dd-секрета или, например, google.com</string>
+
+    <string name="theme_mode_label">Тема</string>
+    <string name="theme_system">Система</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_dark">Тёмная</string>
+    <string name="dynamic_color_title">Динамические цвета Material You</string>
+    <string name="dynamic_color_subtitle">Подстраивать акцент под обои Android</string>
+    <string name="palette_label">Палитра</string>
+    <string name="palette_indigo">Кобальт</string>
+    <string name="palette_ocean">Океан</string>
+    <string name="palette_teal">Бирюза</string>
+    <string name="palette_forest">Шалфей</string>
+    <string name="palette_violet">Фиалка</string>
+    <string name="palette_plum">Слива</string>
+    <string name="palette_crimson">Рубин</string>
+    <string name="palette_espresso">Янтарь</string>
+
+    <string name="save_apply">Сохранить и перезапустить</string>
+    <string name="save_only">Сохранить настройки</string>
+    <string name="settings_saved">Настройки сохранены</string>
+    <string name="invalid_port">Порт должен быть от 1 до 65535</string>
+    <string name="invalid_secret">Секрет должен содержать ровно 32 hex-символа</string>
+    <string name="port_is_not_available">Порт %1$d уже занят</string>
+
+    <!-- Логи -->
+    <string name="logs_title">Логи</string>
+    <string name="logs_search_hint">Фильтр</string>
+    <string name="logs_filter_info">Инфо</string>
+    <string name="logs_filter_errors">Ошибки</string>
+    <string name="logs_filter_debug">Отладка</string>
+    <string name="logs_empty_hint">Запустите прокси, чтобы видеть подключения DC и маршруты</string>
+    <string name="logs_jump_latest">К новым</string>
+    <string name="logs_share_title">Поделиться логами TG WS Proxy</string>
+    <string name="logs_share_failed">Не удалось экспортировать логи</string>
+
+    <!-- О приложении -->
+    <string name="about_title">О приложении</string>
+    <string name="about_hero_desc">Локальный MTProto WebSocket и HTTP/2 мост для Telegram на Android. Чистое Kotlin-ядро без сторонних рантаймов.</string>
+    <string name="about_actions">Диагностика и справка</string>
+    <string name="about_project">О проекте</string>
+    <string name="about_author_label">Автор форка</string>
+    <string name="about_core_label">Ядро</string>
+    <string name="about_core_subtitle">github.com/Flowseal/tg-ws-proxy</string>
+    <string name="build_report">Скопировать диагностический отчёт</string>
+    <string name="build_report_subtitle">Устройство, настройки и последние ошибки</string>
+    <string name="report_copied">Отчёт скопирован</string>
+    <string name="help_title">Как работает маршрутизация</string>
+    <string name="help_subtitle">Прямой пул WS, Cloudflare HTTP/2 для медиа и резервный порт 80</string>
+    <string name="understood">Готово</string>
+
+    <string name="help_auto_dc_title">Прямой пул WS (DC2 / DC4)</string>
+    <string name="help_auto_dc_text">Заранее прогревает WebSocket-туннели к 149.154.167.220 с автоматическим SNI fronting. При блокировке трафик сразу уходит в Cloudflare.</string>
+    <string name="help_cf_h2_title">Cloudflare HTTP/2 и WS по порту 80</string>
+    <string name="help_cf_h2_text">При открытом TLS 443 медиа мультиплексируются по HTTP/2 (/api) с поллингом ACK. Если порт 443 ограничен провайдером, автоматически работает прогретый пул CF WS по порту 80.</string>
+    <string name="help_fake_tls_title">Fake TLS (ee-секрет)</string>
+    <string name="help_fake_tls_text">Оборачивает локальный handshake в профиль TLS 1.3. Для локального подключения на телефоне можно оставить пустым (dd-секрет).</string>
+    <string name="help_network_title">Переключение Wi-Fi и мобильной сети</string>
+    <string name="help_network_text">Сервис автоматически сбрасывает протухшие пулы, DNS-кэш и кулдауны маршрутов при смене сети.</string>
+
+    <!-- Сервис, уведомления и плитка -->
+    <string name="notification_channel_name">Фоновая служба прокси</string>
+    <string name="notification_channel_description">Постоянное уведомление со статусом, трафиком и кнопкой остановки</string>
+    <string name="notification_starting">Запуск локального прокси</string>
+    <string name="notification_running">Работает на локальном порту</string>
+    <string name="notification_restarting">Перезапуск прокси</string>
+    <string name="notification_stopping">Остановка прокси</string>
+    <string name="notification_error">Ошибка: %1$s</string>
+    <string name="notification_traffic">%1$s передано • %2$d активн.</string>
+    <string name="notification_disconnect">Стоп</string>
+    <string name="notification_restart">Перезапуск</string>
+    <string name="tile_connected_port">Активен :%1$d</string>
+    <string name="tile_disconnected">Остановлен</string>
+    <string name="telegram_not_found">Клиент Telegram не найден</string>
+</resources>

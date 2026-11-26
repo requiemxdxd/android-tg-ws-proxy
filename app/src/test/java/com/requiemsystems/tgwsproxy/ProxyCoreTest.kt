@@ -1,0 +1,256 @@
+package com.requiemsystems.tgwsproxy
+
+import com.requiemsystems.tgwsproxy.core.AesCtrStream
+import com.requiemsystems.tgwsproxy.core.CfH2Pool
+import com.requiemsystems.tgwsproxy.core.FakeTls
+import com.requiemsystems.tgwsproxy.core.MsgSplitter
+import com.requiemsystems.tgwsproxy.core.MtProtoCrypto
+import com.requiemsystems.tgwsproxy.core.ProxyConfig
+import com.requiemsystems.tgwsproxy.core.ProxyConstants
+import com.requiemsystems.tgwsproxy.core.ProxyLogger
+import com.requiemsystems.tgwsproxy.core.ProxyStats
+import com.requiemsystems.tgwsproxy.core.RawWebSocket
+import com.requiemsystems.tgwsproxy.core.hexToBytes
+import com.requiemsystems.tgwsproxy.core.randomBytes
+import com.requiemsystems.tgwsproxy.core.sha256
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.experimental.xor
+
+class ProxyCoreTest {
+
+    @Test
+    fun testDecodeCfDomainsMatchesUpstream() {
+        val decoded = ProxyConstants.CFPROXY_DEFAULT_DOMAINS
+        assertEquals(20, decoded.size)
+        for (domain in decoded) {
+            assertTrue("Expected .co.uk domain, got: $domain", domain.endsWith(".co.uk"))
+            assertTrue("Domain must be valid: $domain", ProxyConstants.isValidDomain(domain))
+        }
+        assertEquals("pclead.co.uk", ProxyConstants.decodeCfDomain("virkgj.com"))
+    }
+
+    @Test
+    fun testMtProtoHandshakeAndReencryptionRoundTrip() {
+        val secretHex = "0123456789abcdef0123456789abcdef"
+        val secret = hexToBytes(secretHex)
+
+        val init = randomBytes(64)
+        init[0] = 0x11
+        val prekeyIv = init.copyOfRange(8, 56)
+        val decKey = sha256(prekeyIv.copyOfRange(0, 32), secret)
+        val decIv = prekeyIv.copyOfRange(32, 48)
+        val initStream = AesCtrStream(decKey, decIv)
+        val keystream64 = initStream.update(ByteArray(64))
+
+        val tailPlain = ByteArray(8)
+        System.arraycopy(ProxyConstants.PROTO_TAG_SECURE, 0, tailPlain, 0, 4)
+        val dcIdx = -2
+        tailPlain[4] = (dcIdx and 0xFF).toByte()
+        tailPlain[5] = ((dcIdx ushr 8) and 0xFF).toByte()
+        tailPlain[6] = 0x42
+        tailPlain[7] = 0x24
+        for (i in 0 until 8) {
+            init[56 + i] = tailPlain[i] xor keystream64[56 + i]
+        }
+
+        val parsed = MtProtoCrypto.tryHandshake(init, secret)
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.dcId)
+        assertTrue(parsed.isMedia)
+        assertEquals(ProxyConstants.PROTO_PADDED_INTERMEDIATE_INT, parsed.protoInt)
+
+        val relayInit = MtProtoCrypto.generateRelayInit(parsed.protoTag, -2)
+        val ctx = MtProtoCrypto.buildCryptoCtx(parsed.clientDecPrekeyIv, secret, relayInit)
+
+        val payloadUp = "Hello Telegram Media DC2!".toByteArray()
+        val clientCiphertext = initStream.update(payloadUp)
+        val proxyPlainUp = ctx.cltDec.update(clientCiphertext)
+        assertArrayEquals(payloadUp, proxyPlainUp)
+        val tgCiphertext = ctx.tgEnc.update(proxyPlainUp)
+
+        val tgServerDec = AesCtrStream(relayInit.copyOfRange(8, 40), relayInit.copyOfRange(40, 56))
+        val decRelayInit = tgServerDec.update(relayInit)
+        assertArrayEquals(ProxyConstants.PROTO_TAG_SECURE, decRelayInit.copyOfRange(56, 60))
+        assertArrayEquals(payloadUp, tgServerDec.update(tgCiphertext))
+
+        val revRelay = relayInit.copyOfRange(8, 56).reversedArray()
+        val tgServerEnc = AesCtrStream(revRelay.copyOfRange(0, 32), revRelay.copyOfRange(32, 48))
+        val payloadDown = "ACK from Telegram server".toByteArray()
+        val fromTgCipher = tgServerEnc.update(payloadDown)
+
+        val proxyPlainDown = ctx.tgDec.update(fromTgCipher)
+        val toClientCipher = ctx.cltEnc.update(proxyPlainDown)
+
+        val revClient = prekeyIv.reversedArray()
+        val clientRecvDec = AesCtrStream(
+            sha256(revClient.copyOfRange(0, 32), secret),
+            revClient.copyOfRange(32, 48)
+        )
+        assertArrayEquals(payloadDown, clientRecvDec.update(toClientCipher))
+    }
+
+    @Test
+    fun testMsgSplitterIntermediateFrames() {
+        val splitter = MsgSplitter(ProxyConstants.PROTO_INTERMEDIATE_INT)
+        val p1 = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putInt(8).putLong(111L).array()
+        val p2 = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putInt(12).putLong(222L).putInt(333).array()
+        val combined = p1 + p2
+
+        val firstChunk = combined.copyOfRange(0, 15)
+        val secondChunk = combined.copyOfRange(15, combined.size)
+
+        val parts1 = splitter.split(firstChunk, firstChunk)
+        assertEquals(1, parts1.size)
+        assertArrayEquals(p1, parts1[0])
+
+        val parts2 = splitter.split(secondChunk, secondChunk)
+        assertEquals(1, parts2.size)
+        assertArrayEquals(p2, parts2[0])
+        assertTrue(splitter.flush().isEmpty())
+    }
+
+    @Test
+    fun testFakeTlsVerifyAndReplayProtection() {
+        val secret = hexToBytes("abcdef0123456789abcdef0123456789")
+        val nowSec = 1_750_000_000L
+
+        val hello = ByteArray(128)
+        hello[0] = FakeTls.TLS_RECORD_HANDSHAKE.toByte()
+        hello[1] = 0x03
+        hello[2] = 0x01
+        hello[3] = 0x00
+        hello[4] = (128 - 5).toByte()
+        hello[5] = 0x01
+        hello[43] = 0x20
+        for (i in 44 until 76) hello[i] = i.toByte()
+
+        val hmac = FakeTls.hmacSha256(secret, hello)
+        System.arraycopy(hmac, 0, hello, 11, 28)
+        for (i in 0 until 4) {
+            val tsByte = ((nowSec ushr (i * 8)) and 0xFF).toByte()
+            hello[11 + 28 + i] = hmac[28 + i] xor tsByte
+        }
+
+        val verified = FakeTls.verifyClientHello(hello, secret, nowEpochSec = nowSec)
+        assertNotNull(verified)
+        assertEquals(nowSec, verified!!.timestamp)
+
+        val cache = FakeTls.ReplayCache()
+        assertTrue(cache.firstSeen(verified.clientRandom))
+        assertFalse(cache.firstSeen(verified.clientRandom))
+
+        val sh = FakeTls.buildServerHello(secret, verified.clientRandom, verified.sessionId)
+        assertEquals(FakeTls.TLS_RECORD_HANDSHAKE, sh[0].toInt() and 0xFF)
+        assertNull(FakeTls.verifyClientHello(hello, secret, nowEpochSec = nowSec + 500))
+    }
+
+    @Test
+    fun testRawWebSocketSingleAllocationFrameRoundTripIncluding512KBChunk() {
+        val payloads = listOf(
+            ByteArray(0),
+            "small-control".toByteArray(),
+            ByteArray(4096) { (it * 7).toByte() },
+            ByteArray(512 * 1024) { ((it * 31) xor (it ushr 8)).toByte() }
+        )
+        for (payload in payloads) {
+            val frame = RawWebSocket.buildFrame(RawWebSocket.OP_BINARY, payload, mask = true)
+            val decoded = RawWebSocket.readFrame(ByteArrayInputStream(frame))
+            assertTrue(decoded.fin)
+            assertEquals(RawWebSocket.OP_BINARY, decoded.opcode)
+            assertArrayEquals(payload, decoded.payload)
+        }
+    }
+
+    @Test
+    fun testCfH2IdlePollReplayRecoversDelayedAck() = runBlocking {
+        val stats = ProxyStats()
+        val lane = CfH2Pool.HttpLane("kws2.example.co.uk", 1, OkHttpClient(), stats)
+        val postAttempts = AtomicInteger(0)
+        val delayedAck = ByteArray(24) { (it + 10).toByte() }
+
+        // First POST finishes with empty body (simulating Telegram queuing ACK for later HTTP poll).
+        // Second POST (triggered by recoverLoop idle poll!) returns the delayed ACK!
+        val channel = CfH2Pool.HttpChannel(
+            lane = lane,
+            channelId = 1,
+            label = "test-h2",
+            dc = 2,
+            stats = stats,
+            postFn = { _, onBodySent, onHeadersStarted ->
+                onBodySent()
+                onHeadersStarted()
+                val n = postAttempts.incrementAndGet()
+                if (n == 1) ByteArray(0) else delayedAck
+            }
+        )
+
+        val recoverJob = launch { channel.recoverLoop() }
+        try {
+            // Encrypted packet (first 8 bytes non-zero, <= 64 KB so it's retained for idle polling)
+            val packet = ByteArray(48) { (it + 1).toByte() }
+            assertTrue(channel.send(packet, quick = false, replay = false))
+
+            val received = withTimeout(5_000L) { channel.receive() }
+            assertArrayEquals(delayedAck, received)
+            assertTrue("Expected idle poll replay to execute at least twice", postAttempts.get() >= 2)
+        } finally {
+            recoverJob.cancel()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun testCfH2EncodeReplyFormats() {
+        val body = ByteArray(32) { it.toByte() }
+
+        val abridged = CfH2Pool.encodeReply(body, ProxyConstants.PROTO_TAG_ABRIDGED)
+        assertEquals(33, abridged.size)
+        assertEquals(8, abridged[0].toInt() and 0xFF)
+
+        val inter = CfH2Pool.encodeReply(body, ProxyConstants.PROTO_TAG_INTERMEDIATE)
+        assertEquals(36, inter.size)
+        assertEquals(32, ByteBuffer.wrap(inter, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+
+        val secure = CfH2Pool.encodeReply(body, ProxyConstants.PROTO_TAG_SECURE)
+        assertTrue(secure.size in 36..39)
+        assertEquals(secure.size - 4, ByteBuffer.wrap(secure, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+    }
+
+    @Test
+    fun testProxyConfigLinkAndFormatting() {
+        val secret = "0123456789abcdef0123456789abcdef"
+        val ddCfg = ProxyConfig(host = "127.0.0.1", port = 1443, secret = secret)
+        assertEquals("tg://proxy?server=127.0.0.1&port=1443&secret=dd$secret", ddCfg.buildTgProxyUri())
+
+        val eeCfg = ProxyConfig(host = "0.0.0.0", port = 2443, secret = secret, fakeTlsDomain = "google.com")
+        assertEquals("tg://proxy?server=127.0.0.1&port=2443&secret=ee${secret}676f6f676c652e636f6d", eeCfg.buildTgProxyUri())
+
+        assertEquals("512B/s", ProxyConstants.humanSpeed(512))
+        assertEquals("2.0KB/s", ProxyConstants.humanSpeed(2048))
+    }
+
+    @Test
+    fun testDomainCensoringKeepsTelegramAndMasksOthers() {
+        val msg = "Connecting kws2.web.telegram.org and fallback kws2.pcland.co.uk via 149.154.167.220"
+        val censored = ProxyLogger.censorDomains(msg)
+        assertTrue(censored.contains("kws2.web.telegram.org"))
+        assertTrue(censored.contains("149.154.167.220"))
+        assertFalse(censored.contains("pcland.co.uk"))
+        assertTrue(censored.contains("kw**.pcl***.c*.uk"))
+    }
+}

@@ -1,0 +1,163 @@
+<div align="center">
+
+# TG WS Proxy для Android
+
+**Локальный MTProto-прокси для Telegram на базе WebSocket и HTTP/2 с интерфейсом Material Design 3**
+
+[![Android CI](https://github.com/requiemxdxd/android-tg-ws-proxy/actions/workflows/android-ci.yml/badge.svg)](https://github.com/requiemxdxd/android-tg-ws-proxy/actions/workflows/android-ci.yml)
+[![Release](https://img.shields.io/github/v/release/requiemxdxd/android-tg-ws-proxy?label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7)](https://github.com/requiemxdxd/android-tg-ws-proxy/releases)
+[![Android](https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Pure%20Kotlin-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+</div>
+
+---
+
+**TG WS Proxy** поднимает лёгкий локальный MTProto-мост прямо на смартфоне (`127.0.0.1:1443`) и перенаправляет трафик Telegram через прямые WebSocket-туннели и сеть Cloudflare — **без VPN**, без перехвата остального трафика устройства и без сторонних бинарников.
+
+Протокольное ядро совместимо с [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (`v1.12.0`) и полностью реализовано на **чистом Kotlin + OkHttp HTTP/2**.
+
+---
+
+## Содержание
+
+- [Возможности](#возможности)
+- [Цепочка маршрутизации](#цепочка-маршрутизации)
+- [Установка и запуск](#установка-и-запуск)
+- [Решение частых проблем](#решение-частых-проблем)
+- [Сборка из исходников](#сборка-из-исходников)
+- [Структура проекта](#структура-проекта)
+- [Лицензия и благодарности](#лицензия-и-благодарности)
+
+---
+
+## Возможности
+
+| Категория | Что умеет приложение |
+| :--- | :--- |
+| **Чистое ядро** | 100% Kotlin + OkHttp HTTP/2 — без Python, Rust, JNA и нативных `.so`-библиотек (~1.9 MB APK) |
+| **Ускорение медиа** | Выделенный пул **Cloudflare HTTP/2 (`CfH2Pool`)** для фото, видео и файлов с Idle Poll Replay, учётом квоты трафика и keepalive `20s` |
+| **Обход блокировок** | Автоматический fallback на **Cloudflare WS** (порты `443` и резервный `80` через `CfWsPool`) и пользовательские **CF Workers** |
+| **Fake TLS (`ee`-секрет)** | Опциональная маскировка локального handshake с произвольным SNI-доменом |
+| **Стабильность в фоне** | `ForegroundService` с постоянным счётчиком трафика, кнопками управления в уведомлении и защитой от энергосбережения |
+| **Смена сети без обрывов** | `NetworkMonitor` отслеживает переключение Wi-Fi ↔ мобильная сеть и автоматически сбрасывает протухшие сокеты и DNS-кэш |
+| **Быстрый доступ** | Плитка в шторке быстрых настроек (**Quick Settings Tile**) + опциональный автозапуск при включении телефона |
+| **Material 3 / Material You** | Поддержка системных динамических цветов, углублённая контрастная светлая/тёмная темы и **8 встроенных палитр** |
+| **Диагностика** | Проверка доступности маршрутов с замером задержки (ms), живые метрики скорости/сессий, поиск по логам и экспорт в `.txt` |
+
+---
+
+## Цепочка маршрутизации
+
+При обращении Telegram к дата-центру (DC) прокси автоматически подбирает рабочий и самый быстрый маршрут:
+
+```text
+Telegram (127.0.0.1:1443)
+   ├── 1. Прямой WsPool (DC2 / DC4 · 149.154.167.220:443 + SNI fronting)
+   ├── 2. Cloudflare HTTP/2 (/api, мультиплексирование медиафайлов)
+   ├── 3. Cloudflare WebSocket (TLS 443 → авто-откат на порт 80 при таймауте)
+   ├── 4. Cloudflare Worker (wss://{worker}/apiws — при указании своих доменов)
+   └── 5. Прямой TCP fallback (с экспоненциальным backoff)
+```
+
+---
+
+## Установка и запуск
+
+1. Скачайте последний `app-release.apk` на странице [**Releases**](https://github.com/requiemxdxd/android-tg-ws-proxy/releases) и установите его на Android 7.0+.
+2. На главном экране нажмите большую **кнопку питания**, чтобы запустить локальный прокси.
+3. Нажмите **«Подключить в Telegram»** — приложение передаст параметры `tg://proxy?...` напрямую в установленный клиент Telegram (поддерживаются официальный клиент, AyuGram, exteraGram, Nekogram, Cherrygram, Nagram, Nicegram, Forkgram и др.).
+4. Если появится плашка **«Работа в фоне»**, нажмите **«Разрешить»** и отключите оптимизацию батареи для приложения, чтобы Android не останавливал сервис при погашенном экране.
+
+> **Совет:** вы также можете добавить плитку **TG WS Proxy** в панель быстрых настроек Android, чтобы включать и отключать прокси из шторки уведомлений.
+
+---
+
+## Решение частых проблем
+
+<details>
+<summary><strong>Прокси запущен, но Telegram долго подключается или не грузит медиа</strong></summary>
+
+1. На главном экране нажмите **«Проверить маршруты»** — диагностика покажет, какие пути (`WS Direct`, `WS Fronting`, `CF H2`, `CF WS`) доступны у вашего провайдера и с какой задержкой.
+2. Если провайдер режет TLS на порту `443`, прокси автоматически переключится на порт `80` (`CF WS 80`). При желании этот режим можно зафиксировать в **Настройки → Только порт 80 HTTP (`--no-secure`)**.
+3. Откройте вкладку **Логи** и включите фильтр **Отладка** — там видно, к какому DC и через какой маршрут уходят соединения.
+
+</details>
+
+<details>
+<summary><strong>Прокси самопроизвольно останавливается в фоне</strong></summary>
+
+- Убедитесь, что для приложения отключена оптимизация расхода заряда батареи (**Настройки Android → Приложения → TG WS Proxy → Батарея → Не ограничивать**).
+- На прошивках MIUI / HyperOS / ColorOS / Realme UI дополнительно разрешите **Автозапуск** в настройках системы и закрепите уведомление/задачу при необходимости.
+
+</details>
+
+<details>
+<summary><strong>Где взять секрет или как включить Fake TLS</strong></summary>
+
+- При первом запуске приложение само генерирует случайный 32-символьный hex-секрет (`dd...`).
+- Если нужен `ee`-секрет с маскировкой под домен, укажите домен (например, `google.com`) в поле **Настройки → Маскировка Fake TLS**, сохраните настройки и повторно нажмите **«Подключить в Telegram»**.
+
+</details>
+
+---
+
+## Сборка из исходников
+
+### Окружение
+- **JDK:** 17 или 21
+- **Gradle:** `9.6.0` (Wrapper включён в репозиторий)
+- **Android SDK:** `compileSdk 35`, `minSdk 24`, `targetSdk 35`
+
+### Отладочная сборка и юнит-тесты
+```bash
+git clone https://github.com/requiemxdxd/android-tg-ws-proxy.git
+cd android-tg-ws-proxy
+./gradlew testDebugUnitTest assembleDebug
+```
+
+### Подписанный релизный APK (с R8)
+Создайте `local.properties` в корне проекта (файл исключён из Git в `.gitignore`):
+
+```properties
+sdk.dir=/path/to/Android/sdk
+KEYSTORE_FILE=keystore/release.jks
+KEYSTORE_PASSWORD=your_store_password
+KEY_ALIAS=your_alias
+KEY_PASSWORD=your_key_password
+```
+
+Запустите сборку:
+```bash
+./gradlew testDebugUnitTest assembleRelease
+```
+Собранный и подписанный APK будет находиться по пути `app/build/outputs/apk/release/app-release.apk`.
+
+---
+
+## Структура проекта
+
+```text
+app/src/main/java/com/requiemsystems/tgwsproxy/
+├── core/                  # Сетевое ядро (MTProto, Fake TLS, WsPool, CfH2Pool, CfWsPool, диагностика, логгер)
+├── ui/
+│   ├── components/        # Карточки, кнопка питания, навигационная панель, бейджи маршрутов
+│   ├── screens/           # Экраны «Прокси», «Настройки», «Логи», «Инфо»
+│   └── theme/             # Типографика, скругления, Material You и 8 встроенных палитр
+├── MainActivity.kt        # Корневой экран и адаптивный контейнер навигации
+├── ProxyService.kt        # Foreground-сервис, телеметрия и управление жизненным циклом
+├── ProxyController.kt     # Инициализация конфигурации и запуск/остановка туннеля
+├── SettingsStore.kt       # DataStore-хранилище с @Immutable-снимками настроек
+├── NetworkMonitor.kt      # Реакция на смену Wi-Fi / мобильной сети
+├── ProxyTileService.kt    # Плитка в шторке быстрых настроек Android
+└── BootReceiver.kt        # Автозапуск после перезагрузки устройства
+```
+
+---
+
+## Лицензия и благодарности
+
+- Исходный код распространяется по лицензии [**MIT**](LICENSE).
+- Автор Android-форка: **requiemsystems** ([@requiemxdxd](https://github.com/requiemxdxd)).
+- Оригинальный протокольный движок: [**Flowseal/tg-ws-proxy**](https://github.com/Flowseal/tg-ws-proxy).

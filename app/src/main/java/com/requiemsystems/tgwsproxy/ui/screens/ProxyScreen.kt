@@ -1,0 +1,845 @@
+package com.requiemsystems.tgwsproxy.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.requiemsystems.tgwsproxy.AppSettings
+import com.requiemsystems.tgwsproxy.ProxyController
+import com.requiemsystems.tgwsproxy.ProxyService
+import com.requiemsystems.tgwsproxy.R
+import com.requiemsystems.tgwsproxy.SettingsStore
+import com.requiemsystems.tgwsproxy.core.ProxyConstants
+import com.requiemsystems.tgwsproxy.core.RouteDiagnostics
+import com.requiemsystems.tgwsproxy.core.RouteProbeResult
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveEase
+import com.requiemsystems.tgwsproxy.ui.components.ExpressivePowerTile
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSegmentedRow
+import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
+import com.requiemsystems.tgwsproxy.ui.components.MonoTag
+import com.requiemsystems.tgwsproxy.ui.components.RouteBadgePill
+import com.requiemsystems.tgwsproxy.ui.components.TunnelHopSignature
+import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
+import com.requiemsystems.tgwsproxy.ui.components.semanticNegative
+import com.requiemsystems.tgwsproxy.ui.components.semanticPositive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProxyScreen(
+    settingsStore: SettingsStore,
+    isIgnoringBattery: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    bottomContentPadding: PaddingValues
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
+    val isVerifiedRunning by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
+    val settings by settingsStore.appSettings.collectAsStateWithLifecycle(initialValue = AppSettings())
+
+    if (!settings.isLoaded) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+        }
+        return
+    }
+
+    LaunchedEffect(settings.isLoaded, settings.secretKey) {
+        if (settings.isLoaded && settings.secretKey.isBlank()) {
+            settingsStore.saveSecretKey(ProxyController.generateRandomSecret())
+        }
+    }
+
+    var isStarting by remember { mutableStateOf(false) }
+    var applyMode by rememberSaveable { mutableStateOf("packages") }
+    var showDiagnosticsSheet by remember { mutableStateOf(false) }
+    var isProbing by remember { mutableStateOf(false) }
+    var probeResults by remember { mutableStateOf<List<RouteProbeResult>>(emptyList()) }
+
+    LaunchedEffect(isRunning, isVerifiedRunning) {
+        if (isVerifiedRunning || !isRunning) {
+            isStarting = false
+        }
+    }
+
+    val port = remember(settings.port) { settings.port.toIntOrNull() ?: 1443 }
+    val secretHex = remember(settings.secretKey) {
+        val raw = settings.secretKey.trim().lowercase()
+        if (ProxyController.isValidSecret(raw)) raw else "00000000000000000000000000000000"
+    }
+    val secretWithPrefix = remember(secretHex, settings.fakeTlsDomain) {
+        val ftls = settings.fakeTlsDomain.trim()
+        if (ftls.isEmpty()) {
+            "dd$secretHex"
+        } else {
+            val domainHex = ftls.toByteArray(Charsets.US_ASCII).joinToString("") { "%02x".format(it) }
+            "ee$secretHex$domainHex"
+        }
+    }
+    val linkHost = remember(settings.bindIp) {
+        val raw = settings.bindIp.trim()
+        if (raw.isEmpty() || raw == "0.0.0.0") "127.0.0.1" else raw
+    }
+    val tgProxyUri = remember(linkHost, port, secretWithPrefix) {
+        "tg://proxy?server=$linkHost&port=$port&secret=$secretWithPrefix"
+    }
+    val httpsProxyUri = remember(linkHost, port, secretWithPrefix) {
+        "https://t.me/proxy?server=$linkHost&port=$port&secret=$secretWithPrefix"
+    }
+
+    val isConnecting = isStarting || (isRunning && !isVerifiedRunning)
+    val statusText = when {
+        isVerifiedRunning -> stringResource(R.string.status_connected)
+        isConnecting -> stringResource(R.string.status_connecting)
+        else -> stringResource(R.string.status_disconnected)
+    }
+
+    val runDiagnostics: () -> Unit = remember(settings.customCfDomainEnabled, settings.customCfDomain, settings.disableSecure) {
+        {
+            showDiagnosticsSheet = true
+            if (!isProbing) {
+                isProbing = true
+                probeResults = emptyList()
+                scope.launch {
+                    val customList = if (settings.customCfDomainEnabled) {
+                        ProxyConstants.coerceDomainList(settings.customCfDomain)
+                    } else {
+                        emptyList()
+                    }
+                    probeResults = RouteDiagnostics.runAll(
+                        customCfDomains = customList,
+                        disableSecure = settings.disableSecure
+                    )
+                    isProbing = false
+                }
+            }
+        }
+    }
+
+    val modeTag = when {
+        settings.cfproxyEnabled && settings.disableSecure -> "CF 80"
+        settings.cfproxyEnabled && settings.cfH2MediaEnabled -> "CF + H2"
+        settings.cfproxyEnabled -> "CF WS"
+        else -> stringResource(R.string.direct_mode)
+    }
+
+    val modePackagesLabel = stringResource(R.string.mode_packages)
+    val modeLinkLabel = stringResource(R.string.mode_link)
+    val applyModes = remember(modePackagesLabel, modeLinkLabel) {
+        listOf("packages" to modePackagesLabel, "link" to modeLinkLabel)
+    }
+
+    val cs = MaterialTheme.colorScheme
+    val heroBg by animateColorAsState(
+        targetValue = if (isVerifiedRunning) {
+            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.42f)
+        } else {
+            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.22f)
+        },
+        animationSpec = tween(260, easing = ExpressiveEase),
+        label = "hero_card_bg"
+    )
+    val heroBorder by animateColorAsState(
+        targetValue = if (isVerifiedRunning) {
+            cs.primary.copy(alpha = 0.45f)
+        } else {
+            cs.primary.copy(alpha = 0.24f)
+        },
+        animationSpec = tween(260, easing = ExpressiveEase),
+        label = "hero_card_border"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 12.dp, bottom = bottomContentPadding.calculateBottomPadding() + 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // Header: title left, Material You accented mode tag right
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = stringResource(R.string.app_name),
+                style = MaterialTheme.typography.headlineSmall,
+                color = cs.onSurface
+            )
+            MonoTag(
+                text = "$modeTag · :${settings.port}",
+                accented = true
+            )
+        }
+
+        // Battery exemption prompt (only if not yet granted)
+        AnimatedVisibility(
+            visible = !isIgnoringBattery,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            BatteryExemptionBanner(onAllowClick = onRequestBatteryExemption)
+        }
+
+        // ─── Card 1: Tunnel Control (Accented Material You Hero Panel) ───
+        ExpressiveCard(
+            accented = true,
+            containerColor = heroBg,
+            borderColor = heroBorder,
+            contentPadding = PaddingValues(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            TunnelControlHeaderRow(
+                statusText = statusText,
+                endpoint = "$linkHost:$port",
+                isVerifiedRunning = isVerifiedRunning,
+                isConnecting = isConnecting,
+                onToggle = {
+                    if (isRunning || isStarting) {
+                        ProxyController.stop(context)
+                    } else {
+                        isStarting = true
+                        scope.launch {
+                            val started = ProxyController.startFromSavedSettings(
+                                context = context,
+                                showInvalidPortToast = true
+                            )
+                            if (!started) isStarting = false
+                        }
+                    }
+                }
+            )
+
+            HorizontalDivider(color = cs.primary.copy(alpha = 0.16f))
+
+            // Primary action: Connect in Telegram
+            Button(
+                onClick = {
+                    if (applyMode == "packages") {
+                        ExternalLinks.applyToTelegramPackages(context, tgProxyUri, httpsProxyUri)
+                    } else {
+                        ExternalLinks.openTelegramLink(context, tgProxyUri, httpsProxyUri)
+                    }
+                },
+                enabled = isRunning,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.primary,
+                    contentColor = cs.onPrimary
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.apply_in_telegram),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            ExpressiveSegmentedRow(
+                items = applyModes,
+                selected = applyMode,
+                onSelect = { applyMode = it },
+                height = 42.dp
+            )
+
+            // Copyable URI strip with Material You primary copy icon
+            Surface(
+                onClick = {
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("TG WS Proxy", tgProxyUri))
+                    Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                },
+                shape = RoundedCornerShape(12.dp),
+                color = cs.surfaceContainerHigh,
+                border = BorderStroke(1.dp, hairlineColor()),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = tgProxyUri,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = stringResource(R.string.copy),
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        // ─── Card 2: Pre-unslop Traffic Parameters Monitor (3 metric tiles + active routes) ───
+        LiveTelemetryCard(
+            isRunning = isVerifiedRunning,
+            poolSize = settings.poolSize
+        )
+
+        // Secondary action: Route Diagnostics (Material You tonal button)
+        FilledTonalButton(
+            onClick = runDiagnostics,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NetworkCheck,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.check_routes),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+
+    if (showDiagnosticsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDiagnosticsSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = cs.surfaceContainerLow,
+            contentColor = cs.onSurface
+        ) {
+            RouteDiagnosticsSheetContent(
+                isProbing = isProbing,
+                results = probeResults,
+                onRerun = runDiagnostics,
+                onClose = { showDiagnosticsSheet = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TunnelControlHeaderRow(
+    statusText: String,
+    endpoint: String,
+    isVerifiedRunning: Boolean,
+    isConnecting: Boolean,
+    onToggle: () -> Unit
+) {
+    // Only recomposes when the primary active route string actually changes (never on speed ticks)
+    val activeRouteFlow = remember {
+        ProxyService.liveMetrics
+            .map { it.activeRoutes.firstOrNull() }
+            .distinctUntilChanged()
+    }
+    val activeRoute by activeRouteFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            TunnelHopSignature(
+                endpoint = endpoint,
+                activeRoute = activeRoute,
+                isRunning = isVerifiedRunning,
+                isConnecting = isConnecting
+            )
+        }
+
+        ExpressivePowerTile(
+            isRunning = isVerifiedRunning,
+            isConnecting = isConnecting,
+            onClick = onToggle
+        )
+    }
+}
+
+/**
+ * Restored pre-unslop Traffic Telemetry Card:
+ * - 3 compact parameter tiles: ↑ Скорость (+ total), ↓ Скорость (+ total), Сессии (+ H2)
+ * - Active routes strip with Material You accented pills
+ * - Collects `ProxyService.liveMetrics` internally so 1s updates never recompose parent screens
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LiveTelemetryCard(
+    isRunning: Boolean,
+    poolSize: Int
+) {
+    val metrics by ProxyService.liveMetrics.collectAsStateWithLifecycle()
+    val cs = MaterialTheme.colorScheme
+
+    ExpressiveCard(
+        accented = true,
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        ExpressiveSectionHeader(
+            title = stringResource(R.string.telemetry_speed),
+            icon = Icons.Rounded.Speed,
+            trailing = {
+                Surface(
+                    shape = CircleShape,
+                    color = cs.primaryContainer,
+                    contentColor = cs.onPrimaryContainer,
+                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.22f))
+                ) {
+                    Text(
+                        text = stringResource(R.string.pool_short, poolSize),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            TelemetryTile(
+                label = "↑ ${stringResource(R.string.telemetry_speed)}",
+                value = ProxyConstants.humanSpeed(metrics.speedUpBps),
+                subValue = ProxyConstants.humanBytes(metrics.bytesUp),
+                accentValue = isRunning && metrics.speedUpBps > 0L,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryTile(
+                label = "↓ ${stringResource(R.string.telemetry_speed)}",
+                value = ProxyConstants.humanSpeed(metrics.speedDownBps),
+                subValue = ProxyConstants.humanBytes(metrics.bytesDown),
+                accentValue = isRunning && metrics.speedDownBps > 0L,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryTile(
+                label = stringResource(R.string.telemetry_sessions),
+                value = metrics.activeConnections.toString(),
+                subValue = "H2: ${metrics.h2Connections}",
+                accentValue = isRunning && metrics.activeConnections > 0L,
+                modifier = Modifier.weight(0.78f)
+            )
+        }
+
+        HorizontalDivider(color = cs.primary.copy(alpha = 0.14f))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = stringResource(R.string.telemetry_routes),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurfaceVariant
+            )
+            if (metrics.activeRoutes.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.telemetry_no_routes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant.copy(alpha = 0.78f)
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    metrics.activeRoutes.forEach { route ->
+                        RouteBadgePill(text = route)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryTile(
+    label: String,
+    value: String,
+    subValue: String,
+    accentValue: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = cs.surfaceContainer,
+        contentColor = cs.onSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (accentValue) cs.primary.copy(alpha = 0.28f) else hairlineColor()
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum"
+                ),
+                fontWeight = FontWeight.SemiBold,
+                color = if (accentValue) cs.primary else cs.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subValue,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun BatteryExemptionBanner(onAllowClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = cs.tertiaryContainer,
+        contentColor = cs.onTertiaryContainer,
+        border = BorderStroke(1.dp, cs.tertiary.copy(alpha = 0.28f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.BatteryAlert,
+                contentDescription = null,
+                tint = cs.onTertiaryContainer,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.battery_opt_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onTertiaryContainer
+                )
+                Text(
+                    text = stringResource(R.string.battery_opt_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onTertiaryContainer.copy(alpha = 0.85f)
+                )
+            }
+            Button(
+                onClick = onAllowClick,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.tertiary,
+                    contentColor = cs.onTertiary
+                )
+            ) {
+                Text(
+                    text = stringResource(R.string.battery_opt_action),
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteDiagnosticsSheetContent(
+    isProbing: Boolean,
+    results: List<RouteProbeResult>,
+    onRerun: () -> Unit,
+    onClose: () -> Unit
+) {
+    val okColor = semanticPositive()
+    val errColor = semanticNegative()
+    val cs = MaterialTheme.colorScheme
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.diagnostics_title),
+            style = MaterialTheme.typography.headlineSmall,
+            color = cs.onSurface
+        )
+        Text(
+            text = stringResource(R.string.diagnostics_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.onSurfaceVariant
+        )
+
+        if (isProbing) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 24.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = stringResource(R.string.diagnostics_running),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant
+                )
+            }
+        } else {
+            val bestWorking = remember(results) {
+                results.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (bestWorking != null) cs.primaryContainer else cs.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (bestWorking != null) cs.primary.copy(alpha = 0.30f) else hairlineColor()
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (bestWorking != null) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = if (bestWorking != null) okColor else errColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (bestWorking != null) {
+                            "Рабочий маршрут: ${bestWorking.routeBadge} · ${bestWorking.latencyMs} ms"
+                        } else {
+                            "Ни один из проверенных маршрутов не ответил"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        color = if (bestWorking != null) cs.onPrimaryContainer else cs.onSurface
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                results.forEach { res ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = cs.surfaceContainer,
+                        border = BorderStroke(1.dp, hairlineColor()),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (res.ok) okColor else errColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    MonoTag(
+                                        text = res.routeBadge,
+                                        dotColor = if (res.ok) okColor else errColor
+                                    )
+                                    Text(
+                                        text = res.target,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontFeatureSettings = "tnum"
+                                        ),
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = res.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (res.ok) okColor else cs.onSurfaceVariant
+                                )
+                            }
+                            if (res.latencyMs != null) {
+                                Text(
+                                    text = "${res.latencyMs} ms",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = okColor
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedButton(
+                onClick = onRerun,
+                enabled = !isProbing,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, hairlineColor()),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.diagnostics_rerun))
+            }
+            Button(
+                onClick = onClose,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+            ) {
+                Text(stringResource(R.string.diagnostics_close))
+            }
+        }
+    }
+}
