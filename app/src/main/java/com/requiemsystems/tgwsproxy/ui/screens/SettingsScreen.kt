@@ -326,6 +326,15 @@ fun SettingsScreen(
                     scope.launch { settingsStore.saveAutoStartOnBoot(enabled) }
                 }
             )
+
+            ExpressiveToggleRow(
+                title = stringResource(R.string.auto_check_updates_title),
+                subtitle = stringResource(R.string.auto_check_updates_subtitle),
+                checked = saved.autoCheckUpdates,
+                onCheckedChange = { enabled ->
+                    scope.launch { settingsStore.saveAutoCheckUpdates(enabled) }
+                }
+            )
         }
 
         // ─── Card 2: Routing and Cloudflare ───

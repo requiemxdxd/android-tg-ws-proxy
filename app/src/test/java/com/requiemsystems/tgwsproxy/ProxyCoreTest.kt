@@ -1,6 +1,7 @@
 package com.requiemsystems.tgwsproxy
 
 import com.requiemsystems.tgwsproxy.core.AesCtrStream
+import com.requiemsystems.tgwsproxy.core.AppUpdater
 import com.requiemsystems.tgwsproxy.core.CfH2Pool
 import com.requiemsystems.tgwsproxy.core.FakeTls
 import com.requiemsystems.tgwsproxy.core.MsgSplitter
@@ -252,5 +253,21 @@ class ProxyCoreTest {
         assertTrue(censored.contains("149.154.167.220"))
         assertFalse(censored.contains("pcland.co.uk"))
         assertTrue(censored.contains("kw**.pcl***.c*.uk"))
+    }
+
+    @Test
+    fun testSemanticVersionComparisonForUpdates() {
+        assertEquals(listOf(1, 1, 0), AppUpdater.parseVersionParts("v1.1.0"))
+        assertEquals(listOf(1, 0, 5), AppUpdater.parseVersionParts("1.0.5-hotfix"))
+
+        assertTrue(AppUpdater.isNewerVersion("v1.1.0", "1.0.5"))
+        assertTrue(AppUpdater.isNewerVersion("v1.0.6", "1.0.5"))
+        assertTrue(AppUpdater.isNewerVersion("v1.10.0", "1.2.0"))
+        assertTrue(AppUpdater.isNewerVersion("2.0", "1.9.9"))
+
+        assertFalse(AppUpdater.isNewerVersion("v1.0.5", "1.0.5"))
+        assertFalse(AppUpdater.isNewerVersion("v1.0.4", "1.0.5"))
+        assertFalse(AppUpdater.isNewerVersion("1.0", "1.0.0"))
+        assertFalse(AppUpdater.isNewerVersion("", "1.0.5"))
     }
 }

@@ -21,7 +21,8 @@ data class ThemeSettings(
     val themeMode: String = "system",
     val isDynamicColor: Boolean = true,
     val themePalette: String = "indigo",
-    val logShowDebug: Boolean = SettingsStore.DEFAULT_LOG_SHOW_DEBUG
+    val logShowDebug: Boolean = SettingsStore.DEFAULT_LOG_SHOW_DEBUG,
+    val autoCheckUpdates: Boolean = SettingsStore.DEFAULT_AUTO_CHECK_UPDATES
 )
 
 @Immutable
@@ -65,7 +66,8 @@ data class AppSettings(
     val secretKey: String = "",
     val logShowDebug: Boolean = SettingsStore.DEFAULT_LOG_SHOW_DEBUG,
     val logShowInfo: Boolean = SettingsStore.DEFAULT_LOG_SHOW_INFO,
-    val logShowError: Boolean = SettingsStore.DEFAULT_LOG_SHOW_ERROR
+    val logShowError: Boolean = SettingsStore.DEFAULT_LOG_SHOW_ERROR,
+    val autoCheckUpdates: Boolean = SettingsStore.DEFAULT_AUTO_CHECK_UPDATES
 )
 
 class SettingsStore(private val context: Context) {
@@ -76,6 +78,7 @@ class SettingsStore(private val context: Context) {
         const val DEFAULT_LOG_SHOW_INFO = true
         const val DEFAULT_LOG_SHOW_ERROR = true
         const val DEFAULT_LOG_SHOW_DEBUG = false
+        const val DEFAULT_AUTO_CHECK_UPDATES = true
     }
 
     private object Keys {
@@ -111,6 +114,7 @@ class SettingsStore(private val context: Context) {
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
         val LOG_SHOW_ERROR = booleanPreferencesKey("log_show_error")
         val IS_EXPERIMENTAL_MODE = booleanPreferencesKey("is_experimental_mode")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
     }
 
     private fun Preferences.toAppSettings(): AppSettings = AppSettings(
@@ -146,7 +150,8 @@ class SettingsStore(private val context: Context) {
         secretKey = this[Keys.SECRET_KEY] ?: "",
         logShowDebug = this[Keys.LOG_SHOW_DEBUG] ?: DEFAULT_LOG_SHOW_DEBUG,
         logShowInfo = this[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO,
-        logShowError = this[Keys.LOG_SHOW_ERROR] ?: DEFAULT_LOG_SHOW_ERROR
+        logShowError = this[Keys.LOG_SHOW_ERROR] ?: DEFAULT_LOG_SHOW_ERROR,
+        autoCheckUpdates = this[Keys.AUTO_CHECK_UPDATES] ?: DEFAULT_AUTO_CHECK_UPDATES
     )
 
     val appSettings: Flow<AppSettings> = context.dataStore.data
@@ -159,7 +164,8 @@ class SettingsStore(private val context: Context) {
                 themeMode = prefs[Keys.THEME_MODE] ?: "system",
                 isDynamicColor = prefs[Keys.IS_DYNAMIC_COLOR] ?: true,
                 themePalette = prefs[Keys.THEME_PALETTE] ?: "indigo",
-                logShowDebug = prefs[Keys.LOG_SHOW_DEBUG] ?: DEFAULT_LOG_SHOW_DEBUG
+                logShowDebug = prefs[Keys.LOG_SHOW_DEBUG] ?: DEFAULT_LOG_SHOW_DEBUG,
+                autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: DEFAULT_AUTO_CHECK_UPDATES
             )
         }
         .distinctUntilChanged()
@@ -210,6 +216,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveAutoStartOnBoot(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+    }
+
+    suspend fun saveAutoCheckUpdates(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
     }
 
     suspend fun saveAll(

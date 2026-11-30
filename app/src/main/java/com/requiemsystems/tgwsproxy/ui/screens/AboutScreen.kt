@@ -30,7 +30,9 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,8 +61,10 @@ import com.requiemsystems.tgwsproxy.BuildConfig
 import com.requiemsystems.tgwsproxy.LogEntry
 import com.requiemsystems.tgwsproxy.R
 import com.requiemsystems.tgwsproxy.SettingsStore
+import com.requiemsystems.tgwsproxy.core.AppUpdater
 import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
+import com.requiemsystems.tgwsproxy.core.ReleaseUpdateInfo
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
 import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
@@ -72,6 +76,9 @@ private const val UPSTREAM_REPO_URL = "https://github.com/Flowseal/tg-ws-proxy"
 @Composable
 fun AboutScreen(
     settingsStore: SettingsStore,
+    isCheckingUpdate: Boolean,
+    availableUpdate: ReleaseUpdateInfo?,
+    onCheckForUpdates: () -> Unit,
     bottomContentPadding: PaddingValues
 ) {
     val context = LocalContext.current
@@ -159,13 +166,41 @@ fun AboutScreen(
             }
         }
 
-        // Diagnostics & Help card
+        // Updates, Diagnostics & Help card
         ExpressiveCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ExpressiveSectionHeader(
                 title = stringResource(R.string.about_actions),
                 icon = Icons.Rounded.Info
             )
             Spacer(modifier = Modifier.height(4.dp))
+            AboutRow(
+                title = stringResource(R.string.check_updates),
+                subtitle = when {
+                    isCheckingUpdate -> stringResource(R.string.check_updates_checking)
+                    availableUpdate != null -> stringResource(R.string.check_updates_found, availableUpdate.versionName)
+                    else -> stringResource(R.string.check_updates_current, BuildConfig.VERSION_NAME)
+                },
+                onClick = if (isCheckingUpdate) null else onCheckForUpdates,
+                leading = {
+                    if (isCheckingUpdate) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = cs.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            tint = cs.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                },
+                showArrow = !isCheckingUpdate,
+                highlightSubtitle = availableUpdate != null
+            )
+            HorizontalDivider(color = hairlineColor())
             AboutRow(
                 title = stringResource(R.string.build_report),
                 subtitle = stringResource(R.string.build_report_subtitle),
@@ -208,7 +243,7 @@ fun AboutScreen(
             )
         }
 
-        // Credits card (requiemsystems + Flowseal/tg-ws-proxy only)
+        // Credits card (Author GitHub + Repository + Flowseal/tg-ws-proxy)
         ExpressiveCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ExpressiveSectionHeader(
                 title = stringResource(R.string.about_project),
@@ -217,8 +252,8 @@ fun AboutScreen(
             Spacer(modifier = Modifier.height(4.dp))
             AboutRow(
                 title = stringResource(R.string.about_author_label),
-                subtitle = "requiemsystems",
-                onClick = null,
+                subtitle = stringResource(R.string.about_author_subtitle),
+                onClick = { ExternalLinks.openUrl(context, AppUpdater.AUTHOR_GITHUB_URL) },
                 leading = {
                     Icon(
                         imageVector = Icons.Rounded.Person,
@@ -227,7 +262,22 @@ fun AboutScreen(
                         modifier = Modifier.size(18.dp)
                     )
                 },
-                showArrow = false
+                showArrow = true
+            )
+            HorizontalDivider(color = hairlineColor())
+            AboutRow(
+                title = stringResource(R.string.about_repo_label),
+                subtitle = stringResource(R.string.about_repo_subtitle),
+                onClick = { ExternalLinks.openUrl(context, AppUpdater.REPO_GITHUB_URL) },
+                leading = {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_github),
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
             )
             HorizontalDivider(color = hairlineColor())
             AboutRow(
@@ -295,7 +345,8 @@ private fun AboutRow(
     subtitle: String,
     onClick: (() -> Unit)?,
     leading: @Composable () -> Unit,
-    showArrow: Boolean
+    showArrow: Boolean,
+    highlightSubtitle: Boolean = false
 ) {
     val cs = MaterialTheme.colorScheme
     Row(
@@ -326,7 +377,8 @@ private fun AboutRow(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant
+                fontWeight = if (highlightSubtitle) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (highlightSubtitle) cs.primary else cs.onSurfaceVariant
             )
         }
         if (showArrow) {
