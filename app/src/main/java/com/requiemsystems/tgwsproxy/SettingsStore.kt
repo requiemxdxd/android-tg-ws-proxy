@@ -59,6 +59,7 @@ data class AppSettings(
     val cfproxyEnabled: Boolean = true,
     val cfH2MediaEnabled: Boolean = true,
     val disableSecure: Boolean = false,
+    val cfTlsSplit: Boolean = false,
     val customCfDomainEnabled: Boolean = false,
     val customCfDomain: String = "",
     val cfWorkerDomains: String = "",
@@ -104,6 +105,7 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CF_H2_MEDIA_ENABLED = booleanPreferencesKey("cf_h2_media_enabled")
         val DISABLE_SECURE = booleanPreferencesKey("disable_secure")
+        val CF_TLS_SPLIT = booleanPreferencesKey("cf_tls_split")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
         val CF_WORKER_DOMAINS = stringPreferencesKey("cf_worker_domains")
@@ -143,6 +145,7 @@ class SettingsStore(private val context: Context) {
         cfproxyEnabled = this[Keys.CFPROXY_ENABLED] ?: true,
         cfH2MediaEnabled = this[Keys.CF_H2_MEDIA_ENABLED] ?: true,
         disableSecure = this[Keys.DISABLE_SECURE] ?: false,
+        cfTlsSplit = this[Keys.CF_TLS_SPLIT] ?: false,
         customCfDomainEnabled = this[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false,
         customCfDomain = this[Keys.CUSTOM_CF_DOMAIN] ?: "",
         cfWorkerDomains = this[Keys.CF_WORKER_DOMAINS] ?: "",
@@ -243,6 +246,7 @@ class SettingsStore(private val context: Context) {
         cfproxyEnabled: Boolean,
         cfH2MediaEnabled: Boolean,
         disableSecure: Boolean,
+        cfTlsSplit: Boolean,
         customCfDomainEnabled: Boolean,
         customCfDomain: String,
         cfWorkerDomains: String,
@@ -270,6 +274,7 @@ class SettingsStore(private val context: Context) {
             it[Keys.CFPROXY_ENABLED] = cfproxyEnabled
             it[Keys.CF_H2_MEDIA_ENABLED] = cfH2MediaEnabled
             it[Keys.DISABLE_SECURE] = disableSecure
+            it[Keys.CF_TLS_SPLIT] = cfTlsSplit
             it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
             it[Keys.CUSTOM_CF_DOMAIN] = customCfDomain
             it[Keys.CF_WORKER_DOMAINS] = cfWorkerDomains

@@ -59,7 +59,8 @@ private fun monoMs(): Long = System.nanoTime() / 1_000_000L
  */
 class CfH2Pool(
     private val balancer: CfBalancer,
-    private val stats: ProxyStats
+    private val stats: ProxyStats,
+    private val tlsSplit: Boolean = false
 ) {
     companion object {
         const val MAX_PACKET = 4 * 1024 * 1024
@@ -271,6 +272,11 @@ class CfH2Pool(
     private val baseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(DnsResolver)
+            .apply {
+                if (tlsSplit) {
+                    socketFactory(TlsSplitSocketFactory(256 * 1024))
+                }
+            }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(sharedConnectionPool)
             .dispatcher(sharedDispatcher)

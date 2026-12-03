@@ -110,6 +110,7 @@ fun SettingsScreen(
     var cfEnabled by remember { mutableStateOf(saved.cfproxyEnabled) }
     var h2Media by remember { mutableStateOf(saved.cfH2MediaEnabled) }
     var disableSecure by remember { mutableStateOf(saved.disableSecure) }
+    var cfTlsSplit by remember { mutableStateOf(saved.cfTlsSplit) }
     var customCfEnabled by remember { mutableStateOf(saved.customCfDomainEnabled) }
     var customCf by remember { mutableStateOf(saved.customCfDomain) }
     var cfWorker by remember { mutableStateOf(saved.cfWorkerDomains) }
@@ -141,6 +142,7 @@ fun SettingsScreen(
         saved.cfproxyEnabled,
         saved.cfH2MediaEnabled,
         saved.disableSecure,
+        saved.cfTlsSplit,
         saved.customCfDomainEnabled,
         saved.customCfDomain,
         saved.cfWorkerDomains,
@@ -168,6 +170,7 @@ fun SettingsScreen(
         cfEnabled = saved.cfproxyEnabled
         h2Media = saved.cfH2MediaEnabled
         disableSecure = saved.disableSecure
+        cfTlsSplit = saved.cfTlsSplit
         customCfEnabled = saved.customCfDomainEnabled
         customCf = saved.customCfDomain
         cfWorker = saved.cfWorkerDomains
@@ -215,6 +218,7 @@ fun SettingsScreen(
                         cfproxyEnabled = cfEnabled,
                         cfH2MediaEnabled = h2Media,
                         disableSecure = disableSecure,
+                        cfTlsSplit = cfTlsSplit,
                         customCfDomainEnabled = customCfEnabled,
                         customCfDomain = customCf.trim(),
                         cfWorkerDomains = cfWorker.trim(),
@@ -408,6 +412,14 @@ fun SettingsScreen(
                 checked = disableSecure,
                 enabled = cfEnabled,
                 onCheckedChange = { disableSecure = it }
+            )
+
+            ExpressiveToggleRow(
+                title = stringResource(R.string.cf_tls_split_title),
+                subtitle = stringResource(R.string.cf_tls_split_subtitle),
+                checked = cfTlsSplit,
+                enabled = cfEnabled && !disableSecure,
+                onCheckedChange = { cfTlsSplit = it }
             )
 
             ExpressiveToggleRow(

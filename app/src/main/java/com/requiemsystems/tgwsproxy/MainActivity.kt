@@ -50,13 +50,11 @@ import com.requiemsystems.tgwsproxy.ui.components.AppUpdateDialog
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveFloatingNavBar
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveNavDestination
 import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
-import com.requiemsystems.tgwsproxy.ui.components.UpdateInstallPhase
 import com.requiemsystems.tgwsproxy.ui.screens.AboutScreen
 import com.requiemsystems.tgwsproxy.ui.screens.LogsScreen
 import com.requiemsystems.tgwsproxy.ui.screens.ProxyScreen
 import com.requiemsystems.tgwsproxy.ui.screens.SettingsScreen
 import com.requiemsystems.tgwsproxy.ui.theme.TgWsProxyTheme
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -121,42 +119,22 @@ private fun TgWsProxyApp(
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var installPhase by remember { mutableStateOf<UpdateInstallPhase>(UpdateInstallPhase.Idle) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var suppressNextStartCheck by remember { mutableStateOf(false) }
 
     val currentAutoCheck by rememberUpdatedState(autoCheckUpdates)
 
-    val launchInstall: (java.io.File) -> Unit = remember(context) {
-        { apkFile ->
-            if (!AppUpdater.canRequestPackageInstalls(context)) {
-                installPhase = UpdateInstallPhase.NeedsPermission(apkFile)
-            } else {
-                suppressNextStartCheck = true
-                if (!AppUpdater.installApk(context, apkFile)) {
-                    Toast.makeText(context, context.getString(R.string.update_install_failed), Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
     val runUpdateCheck: (manual: Boolean) -> Unit = remember(context) {
         { manual ->
-            if (!isCheckingUpdate && downloadJob == null) {
+            if (!isCheckingUpdate) {
                 isCheckingUpdate = true
                 scope.launch {
                     when (val outcome = AppUpdater.checkForUpdate(BuildConfig.VERSION_NAME)) {
                         is UpdateCheckOutcome.Available -> {
-                            val sameTag = availableUpdate?.tagName == outcome.release.tagName
                             availableUpdate = outcome.release
-                            if (!sameTag || installPhase is UpdateInstallPhase.Failed) {
-                                installPhase = UpdateInstallPhase.Idle
-                            }
                             showUpdateDialog = true
                         }
                         UpdateCheckOutcome.UpToDate -> {
                             availableUpdate = null
-                            installPhase = UpdateInstallPhase.Idle
                             if (manual) {
                                 Toast.makeText(context, context.getString(R.string.update_up_to_date), Toast.LENGTH_SHORT).show()
                             }
@@ -183,18 +161,12 @@ private fun TgWsProxyApp(
                 Lifecycle.Event.ON_START -> {
                     if (suppressNextStartCheck) {
                         suppressNextStartCheck = false
-                    } else if (currentAutoCheck && downloadJob == null) {
+                    } else if (currentAutoCheck) {
                         runUpdateCheck(false)
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isIgnoringBattery = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
-                    val phase = installPhase
-                    if (phase is UpdateInstallPhase.NeedsPermission && AppUpdater.canRequestPackageInstalls(context)) {
-                        installPhase = UpdateInstallPhase.ReadyToInstall(phase.apkFile)
-                        suppressNextStartCheck = true
-                        AppUpdater.installApk(context, phase.apkFile)
-                    }
                 }
                 else -> Unit
             }
@@ -267,14 +239,7 @@ private fun TgWsProxyApp(
                     settingsStore = settingsStore,
                     isCheckingUpdate = isCheckingUpdate,
                     availableUpdate = availableUpdate,
-                    onCheckForUpdates = {
-                        val existing = availableUpdate
-                        if (existing != null && installPhase !is UpdateInstallPhase.Idle) {
-                            showUpdateDialog = true
-                        } else {
-                            runUpdateCheck(true)
-                        }
-                    },
+                    onCheckForUpdates = { runUpdateCheck(true) },
                     bottomContentPadding = pageBottomPadding
                 )
             }
@@ -285,55 +250,12 @@ private fun TgWsProxyApp(
     if (showUpdateDialog && activeRelease != null) {
         AppUpdateDialog(
             release = activeRelease,
-            phase = installPhase,
-            onStartDownload = {
-                if (downloadJob != null) return@AppUpdateDialog
-                installPhase = UpdateInstallPhase.Downloading(0L, activeRelease.apkSizeBytes)
-                downloadJob = scope.launch {
-                    val result = AppUpdater.downloadApk(
-                        context = context,
-                        release = activeRelease,
-                        onProgress = { downloaded, total ->
-                            installPhase = UpdateInstallPhase.Downloading(downloaded, total)
-                        }
-                    )
-                    downloadJob = null
-                    result.onSuccess { file ->
-                        if (AppUpdater.canRequestPackageInstalls(context)) {
-                            installPhase = UpdateInstallPhase.ReadyToInstall(file)
-                            launchInstall(file)
-                        } else {
-                            installPhase = UpdateInstallPhase.NeedsPermission(file)
-                        }
-                    }.onFailure { err ->
-                        installPhase = UpdateInstallPhase.Failed(
-                            err.message ?: err.javaClass.simpleName
-                        )
-                    }
-                }
-            },
-            onCancelDownload = {
-                downloadJob?.cancel()
-                downloadJob = null
-                installPhase = UpdateInstallPhase.Idle
-            },
-            onRequestInstallPermission = {
-                val intent = AppUpdater.createUnknownSourcesSettingsIntent(context)
-                if (intent != null) {
-                    suppressNextStartCheck = true
-                    runCatching { context.startActivity(intent) }
-                }
-            },
-            onInstallApk = launchInstall,
             onOpenGitHub = {
                 suppressNextStartCheck = true
+                showUpdateDialog = false
                 ExternalLinks.openUrl(context, activeRelease.htmlUrl)
             },
-            onDismiss = {
-                if (downloadJob == null) {
-                    showUpdateDialog = false
-                }
-            }
+            onDismiss = { showUpdateDialog = false }
         )
     }
 }

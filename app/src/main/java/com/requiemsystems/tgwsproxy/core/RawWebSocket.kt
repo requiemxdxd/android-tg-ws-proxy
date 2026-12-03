@@ -211,6 +211,7 @@ class RawWebSocket private constructor(
             path: String = ProxyConstants.WS_PATH,
             sni: String? = null,
             secure: Boolean = true,
+            splitClientHello: Boolean = false,
             bufferSize: Int = 256 * 1024
         ): RawWebSocket = withContext(Dispatchers.IO) {
             val effectiveSni = sni ?: domain
@@ -222,7 +223,11 @@ class RawWebSocket private constructor(
             var activeSocket: Socket? = null
             try {
                 val resolvedIp = DnsResolver.resolvePreferIpv4(host)
-                val raw = Socket()
+                val raw: Socket = if (secure && splitClientHello) {
+                    TlsSplitSocket(bufferSize)
+                } else {
+                    Socket()
+                }
                 activeSocket = raw
                 configureSocket(raw, bufferSize, connectTimeoutMs)
                 raw.connect(InetSocketAddress(resolvedIp, port), connectTimeoutMs)

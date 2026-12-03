@@ -719,6 +719,7 @@ class CfWsPool(
 
     private fun scheduleRefillLocked(dc: Int) {
         if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
+        if (CfWebSocket.isCfInGlobalCooldown()) return
         val now = monotonicMs()
         val target = min(config.poolSize, CF_WS_PER_DC_TARGET)
         val currentSize = idle[dc]?.size ?: 0
@@ -752,7 +753,8 @@ class CfWsPool(
                             secure = secure,
                             path = ProxyConstants.WS_PATH,
                             timeoutMs = 6_000L,
-                            bufferSize = config.bufferSize
+                            bufferSize = config.bufferSize,
+                            splitClientHello = config.cfTlsSplit
                         )
                     }
                 }.awaitAll().filterNotNull()

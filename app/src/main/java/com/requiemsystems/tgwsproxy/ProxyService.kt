@@ -47,7 +47,8 @@ data class ProxyLiveMetrics(
     val cfConnections: Long = 0L,
     val tcpConnections: Long = 0L,
     val activeRoutes: List<String> = emptyList(),
-    val activePort: Int = 1443
+    val activePort: Int = 1443,
+    val routeFailures: Long = 0L
 )
 
 class ProxyService : Service() {
@@ -272,7 +273,8 @@ class ProxyService : Service() {
                     cfConnections = st.connectionsCfProxy.get(),
                     tcpConnections = st.connectionsTcpFallback.get(),
                     activeRoutes = st.recentRoutes(),
-                    activePort = server.config.port
+                    activePort = server.config.port,
+                    routeFailures = st.routeFailures.get()
                 )
                 if (_liveMetrics.value != next) {
                     _liveMetrics.value = next

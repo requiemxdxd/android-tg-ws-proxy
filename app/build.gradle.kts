@@ -5,6 +5,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+base {
+    archivesName.set("TG-WS-Proxy-v1.2.0")
+}
+
 android {
     namespace = "com.requiemsystems.tgwsproxy"
     compileSdk = 35
@@ -13,8 +17,8 @@ android {
         applicationId = "com.requiemsystems.tgwsproxy"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.0"
+        versionCode = 8
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -42,7 +46,7 @@ android {
                 storePassword = localProperties.getProperty("KEYSTORE_PASSWORD")
                 keyAlias = localProperties.getProperty("KEY_ALIAS")
                 keyPassword = localProperties.getProperty("KEY_PASSWORD")
-                enableV1Signing = true
+                enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
             }

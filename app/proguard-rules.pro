@@ -1,4 +1,6 @@
 # ProGuard / R8 rules for TG WS Proxy (com.requiemsystems.tgwsproxy)
+# Keep R8 shrinking & optimization while disabling class/method obfuscation (open-source app, reduces AV/Play Protect false positives)
+-dontobfuscate
 
 # Android components
 -keep class com.requiemsystems.tgwsproxy.MainActivity { *; }

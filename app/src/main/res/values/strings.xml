@@ -73,6 +73,10 @@
     <string name="cf_h2_media_subtitle">Multiplex uploads and downloads on /api with idle ACK polling</string>
     <string name="disable_secure_title">HTTP port 80 only (--no-secure)</string>
     <string name="disable_secure_subtitle">Adaptive 443 / 80 timeout failover is enabled by default</string>
+    <string name="cf_tls_split_title">TLS ClientHello Split (SNI bypass)</string>
+    <string name="cf_tls_split_subtitle">Experimental: splits the first Cloudflare TLS packet with TCP_NODELAY to bypass simple SNI filters</string>
+    <string name="route_hint_title">Connection routes are failing</string>
+    <string name="route_hint_desc">Run route diagnostics or try enabling TLS ClientHello Split / port 80 in settings</string>
     <string name="custom_cf_domain_title">Custom Cloudflare domains</string>
     <string name="custom_cf_domain_hint">Space or comma separated</string>
     <string name="cf_worker_domains_label">CF Worker domains (optional)</string>

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.NetworkCheck
@@ -46,6 +47,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -166,7 +168,12 @@ fun ProxyScreen(
         else -> stringResource(R.string.status_disconnected)
     }
 
-    val runDiagnostics: () -> Unit = remember(settings.customCfDomainEnabled, settings.customCfDomain, settings.disableSecure) {
+    val runDiagnostics: () -> Unit = remember(
+        settings.customCfDomainEnabled,
+        settings.customCfDomain,
+        settings.disableSecure,
+        settings.cfTlsSplit
+    ) {
         {
             showDiagnosticsSheet = true
             if (!isProbing) {
@@ -180,7 +187,8 @@ fun ProxyScreen(
                     }
                     probeResults = RouteDiagnostics.runAll(
                         customCfDomains = customList,
-                        disableSecure = settings.disableSecure
+                        disableSecure = settings.disableSecure,
+                        cfTlsSplit = settings.cfTlsSplit
                     )
                     isProbing = false
                 }
@@ -190,10 +198,25 @@ fun ProxyScreen(
 
     val modeTag = when {
         settings.cfproxyEnabled && settings.disableSecure -> "CF 80"
+        settings.cfproxyEnabled && settings.cfTlsSplit && settings.cfH2MediaEnabled -> "CF H2·Split"
+        settings.cfproxyEnabled && settings.cfTlsSplit -> "CF·Split"
         settings.cfproxyEnabled && settings.cfH2MediaEnabled -> "CF + H2"
         settings.cfproxyEnabled -> "CF WS"
         else -> stringResource(R.string.direct_mode)
     }
+
+    var hintDismissed by remember { mutableStateOf(false) }
+    LaunchedEffect(isVerifiedRunning) {
+        if (!isVerifiedRunning) {
+            hintDismissed = false
+        }
+    }
+    val showRouteFailureHintFlow = remember {
+        ProxyService.liveMetrics
+            .map { it.routeFailures >= 2L && it.bytesDown == 0L }
+            .distinctUntilChanged()
+    }
+    val hasRouteFailures by showRouteFailureHintFlow.collectAsStateWithLifecycle(initialValue = false)
 
     val modePackagesLabel = stringResource(R.string.mode_packages)
     val modeLinkLabel = stringResource(R.string.mode_link)
@@ -255,6 +278,18 @@ fun ProxyScreen(
             exit = shrinkVertically() + fadeOut()
         ) {
             BatteryExemptionBanner(onAllowClick = onRequestBatteryExemption)
+        }
+
+        // Error-triggered routing hint (shown ONLY when real route errors occur with 0 received bytes)
+        AnimatedVisibility(
+            visible = isVerifiedRunning && hasRouteFailures && !hintDismissed,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            RouteFailureHintBanner(
+                onDiagnoseClick = runDiagnostics,
+                onDismiss = { hintDismissed = true }
+            )
         }
 
         // ─── Card 1: Tunnel Control (Accented Material You Hero Panel) ───
@@ -609,6 +644,85 @@ private fun TelemetryTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun RouteFailureHintBanner(
+    onDiagnoseClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = cs.errorContainer,
+        contentColor = cs.onErrorContainer,
+        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.30f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = cs.onErrorContainer,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.route_hint_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = cs.onErrorContainer
+                    )
+                    Text(
+                        text = stringResource(R.string.route_hint_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onErrorContainer.copy(alpha = 0.88f)
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = stringResource(R.string.diagnostics_close),
+                        tint = cs.onErrorContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Button(
+                onClick = onDiagnoseClick,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.error,
+                    contentColor = cs.onError
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.NetworkCheck,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.check_routes),
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
         }
     }
 }

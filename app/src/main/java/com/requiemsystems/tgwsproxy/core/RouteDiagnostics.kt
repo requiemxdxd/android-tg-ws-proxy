@@ -30,20 +30,28 @@ data class RouteProbeResult(
  */
 object RouteDiagnostics {
 
-    private val probeClient: OkHttpClient by lazy {
+    private fun createProbeClient(tlsSplit: Boolean): OkHttpClient =
         OkHttpClient.Builder()
             .dns(DnsResolver)
+            .apply {
+                if (tlsSplit) {
+                    socketFactory(TlsSplitSocketFactory(64 * 1024))
+                }
+            }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(3500, TimeUnit.MILLISECONDS)
             .readTimeout(3500, TimeUnit.MILLISECONDS)
             .callTimeout(4500, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .build()
-    }
+
+    private val probeClient: OkHttpClient by lazy { createProbeClient(false) }
+    private val splitProbeClient: OkHttpClient by lazy { createProbeClient(true) }
 
     suspend fun runAll(
         customCfDomains: List<String> = emptyList(),
-        disableSecure: Boolean = false
+        disableSecure: Boolean = false,
+        cfTlsSplit: Boolean = false
     ): List<RouteProbeResult> = coroutineScope {
         val domainPool = if (customCfDomains.isNotEmpty()) {
             customCfDomains.take(3)
@@ -54,11 +62,12 @@ object RouteDiagnostics {
         val tasks = mutableListOf(
             async(Dispatchers.IO) { probeDirectWs(fronted = false) },
             async(Dispatchers.IO) { probeDirectWs(fronted = true) },
-            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false) }
+            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, cfTlsSplit = false) },
+            async(Dispatchers.IO) { probeDirectTcp() }
         )
         if (!disableSecure) {
-            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool) })
-            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true) })
+            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, cfTlsSplit = cfTlsSplit) })
+            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, cfTlsSplit = cfTlsSplit) })
         }
         tasks.awaitAll()
     }
@@ -105,7 +114,23 @@ object RouteDiagnostics {
         }
     }
 
-    private suspend fun probeCfH2(domains: List<String>): RouteProbeResult = withContext(Dispatchers.IO) {
+    private suspend fun probeDirectTcp(): RouteProbeResult = withContext(Dispatchers.IO) {
+        val ip = ProxyConstants.DC_DEFAULT_IPS[2] ?: "149.154.167.51"
+        val started = System.nanoTime()
+        try {
+            java.net.Socket().use { sock ->
+                RawWebSocket.configureSocket(sock, 32 * 1024, soTimeoutMs = 3_000)
+                sock.connect(java.net.InetSocketAddress(ip, 443), 3_000)
+                val rtt = (System.nanoTime() - started) / 1_000_000L
+                RouteProbeResult("direct_tcp", "TCP", "$ip:443", true, rtt, "TCP 443 OK")
+            }
+        } catch (e: Exception) {
+            RouteProbeResult("direct_tcp", "TCP", "$ip:443", false, null, friendlyError(e))
+        }
+    }
+
+    private suspend fun probeCfH2(domains: List<String>, cfTlsSplit: Boolean): RouteProbeResult = withContext(Dispatchers.IO) {
+        val client = if (cfTlsSplit) splitProbeClient else probeClient
         var lastError = "Недоступно"
         var lastHost = ProxyLogger.censorDomains("kws2.${domains.firstOrNull().orEmpty()}")
         for (cfDomain in domains) {
@@ -114,18 +139,19 @@ object RouteDiagnostics {
             val started = System.nanoTime()
             try {
                 val req = Request.Builder().url("https://$host/api").head().build()
-                probeClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     val rtt = (System.nanoTime() - started) / 1_000_000L
                     val isH2 = resp.protocol == Protocol.HTTP_2
                     val ok = isH2 && (resp.code in 200..299 || resp.code == 405 || resp.code == 501)
                     if (ok) {
+                        val suffix = if (cfTlsSplit) " + Split" else ""
                         return@withContext RouteProbeResult(
                             id = "cf_h2",
                             routeBadge = "CF H2",
                             target = "$lastHost:443",
                             ok = true,
                             latencyMs = rtt,
-                            detail = "HTTP/2 OK (${resp.code})"
+                            detail = "HTTP/2 OK (${resp.code})$suffix"
                         )
                     }
                     lastError = "${resp.protocol} HTTP ${resp.code}"
@@ -137,7 +163,11 @@ object RouteDiagnostics {
         RouteProbeResult("cf_h2", "CF H2", "$lastHost:443", false, null, lastError)
     }
 
-    private suspend fun probeCfWs(domains: List<String>, secure: Boolean): RouteProbeResult = withContext(Dispatchers.IO) {
+    private suspend fun probeCfWs(
+        domains: List<String>,
+        secure: Boolean,
+        cfTlsSplit: Boolean
+    ): RouteProbeResult = withContext(Dispatchers.IO) {
         val port = if (secure) 443 else 80
         val id = if (secure) "cf_ws_tls" else "cf_ws_http"
         val badge = if (secure) "CF WS 443" else "CF WS 80"
@@ -153,17 +183,19 @@ object RouteDiagnostics {
                     domain = host,
                     timeoutMs = 3_500L,
                     path = ProxyConstants.WS_PATH,
-                    secure = secure
+                    secure = secure,
+                    splitClientHello = secure && cfTlsSplit
                 )
                 val rtt = (System.nanoTime() - started) / 1_000_000L
                 ws.closeNow()
+                val splitTag = if (secure && cfTlsSplit) " + Split" else ""
                 return@withContext RouteProbeResult(
                     id = id,
                     routeBadge = badge,
                     target = "$lastHost:$port",
                     ok = true,
                     latencyMs = rtt,
-                    detail = if (secure) "WSS 101 OK (TLS 443)" else "WS 101 OK (HTTP 80)"
+                    detail = if (secure) "WSS 101 OK (TLS 443$splitTag)" else "WS 101 OK (HTTP 80)"
                 )
             } catch (e: Exception) {
                 lastError = friendlyError(e)

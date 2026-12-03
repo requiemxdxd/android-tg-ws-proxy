@@ -1,23 +1,13 @@
 package com.requiemsystems.tgwsproxy.core
 
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
 import androidx.compose.runtime.Immutable
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.coroutineContext
 
 @Immutable
 data class ReleaseUpdateInfo(
@@ -51,17 +41,8 @@ object AppUpdater {
             .build()
     }
 
-    private val downloadClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
-
     /**
-     * Parses semantic version components from strings like "v1.1.0", "1.0.5", "v1.2.3-rc1".
+     * Parses semantic version components from strings like "v1.2.0", "1.0.5", "v1.2.3-rc1".
      */
     fun parseVersionParts(raw: String): List<Int> {
         val cleaned = raw.trim()
@@ -139,7 +120,7 @@ object AppUpdater {
                         val url = asset.optString("browser_download_url").trim()
                         val size = asset.optLong("size", 0L)
                         if (name.endsWith(".apk", ignoreCase = true) && url.isNotEmpty()) {
-                            if (chosenApkUrl == null || name.equals("app-release.apk", ignoreCase = true)) {
+                            if (chosenApkUrl == null || name.contains("release", ignoreCase = true)) {
                                 chosenApkUrl = url
                                 chosenApkSize = size
                                 chosenApkName = name
@@ -167,124 +148,5 @@ object AppUpdater {
         } catch (e: Exception) {
             UpdateCheckOutcome.Error(e.message ?: e.javaClass.simpleName)
         }
-    }
-
-    suspend fun downloadApk(
-        context: Context,
-        release: ReleaseUpdateInfo,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
-    ): Result<File> = withContext(Dispatchers.IO) {
-        val url = release.apkDownloadUrl
-            ?: return@withContext Result.failure(IllegalStateException("APK asset missing"))
-
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val safeTag = release.versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val finalFile = File(updatesDir, "tg-ws-proxy-$safeTag.apk")
-        val partFile = File(updatesDir, "tg-ws-proxy-$safeTag.apk.part")
-
-        try {
-            // Remove older cached APKs
-            updatesDir.listFiles()?.forEach { file ->
-                if (file.name != finalFile.name && file.name != partFile.name) {
-                    runCatching { file.delete() }
-                }
-            }
-
-            if (finalFile.exists() && release.apkSizeBytes > 0L && finalFile.length() == release.apkSizeBytes) {
-                onProgress(release.apkSizeBytes, release.apkSizeBytes)
-                return@withContext Result.success(finalFile)
-            }
-
-            if (partFile.exists()) {
-                partFile.delete()
-            }
-
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "TG-WS-Proxy-Android")
-                .build()
-
-            downloadClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("HTTP ${response.code}"))
-                }
-                val body = response.body
-                    ?: return@withContext Result.failure(IllegalStateException("Empty body"))
-
-                val contentLength = body.contentLength().let {
-                    if (it > 0L) it else release.apkSizeBytes
-                }
-
-                var downloaded = 0L
-                val buffer = ByteArray(32 * 1024)
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, contentLength)
-                        }
-                        output.flush()
-                    }
-                }
-
-                if (downloaded <= 0L) {
-                    partFile.delete()
-                    return@withContext Result.failure(IllegalStateException("Downloaded 0 bytes"))
-                }
-                if (finalFile.exists()) {
-                    finalFile.delete()
-                }
-                if (!partFile.renameTo(finalFile)) {
-                    partFile.copyTo(finalFile, overwrite = true)
-                    partFile.delete()
-                }
-                Result.success(finalFile)
-            }
-        } catch (e: CancellationException) {
-            runCatching { partFile.delete() }
-            throw e
-        } catch (e: Exception) {
-            runCatching { partFile.delete() }
-            Result.failure(e)
-        }
-    }
-
-    fun canRequestPackageInstalls(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
-
-    fun createUnknownSourcesSettingsIntent(context: Context): Intent? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-        return Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:${context.packageName}")
-        ).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    }
-
-    fun installApk(context: Context, apkFile: File): Boolean {
-        return runCatching {
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                apkFile
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
     }
 }

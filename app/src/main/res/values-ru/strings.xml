@@ -73,6 +73,10 @@
     <string name="cf_h2_media_subtitle">Мультиплексирование фото и видео по /api с поллингом ACK</string>
     <string name="disable_secure_title">Только порт 80 HTTP (--no-secure)</string>
     <string name="disable_secure_subtitle">Авто-переключение 443 / 80 при таймауте уже встроено</string>
+    <string name="cf_tls_split_title">TLS ClientHello Split (обход SNI)</string>
+    <string name="cf_tls_split_subtitle">Экспериментально: делит первый TLS-пакет к Cloudflare с TCP_NODELAY для обхода простых SNI-фильтров</string>
+    <string name="route_hint_title">Маршруты не отвечают</string>
+    <string name="route_hint_desc">Запустите проверку маршрутов или попробуйте включить TLS ClientHello Split / порт 80 в настройках</string>
     <string name="custom_cf_domain_title">Свои домены Cloudflare</string>
     <string name="custom_cf_domain_hint">Через пробел или запятую</string>
     <string name="cf_worker_domains_label">Домены CF Worker (опционально)</string>

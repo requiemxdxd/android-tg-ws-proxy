@@ -1,10 +1,12 @@
 package com.requiemsystems.tgwsproxy.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -15,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -37,6 +40,12 @@ class TgWsProxyServer(val config: ProxyConfig) {
         private const val BAD_HANDSHAKE_DRAIN_LIMIT = 64 * 1024
         private const val TCP_BACKOFF_INITIAL_MS = 30_000L
         private const val TCP_BACKOFF_MAX_MS = 3_600_000L
+        private const val HAPPY_EYEBALLS_DELAY_MS = 1_800L
+    }
+
+    private sealed interface FallbackWinner {
+        data class CfWs(val ws: RawWebSocket, val domain: String) : FallbackWinner
+        data class DirectTcp(val socket: Socket) : FallbackWinner
     }
 
     val stats = ProxyStats()
@@ -93,7 +102,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
         val wp = WsPool(scope, config, stats)
         val cwp = CfWorkerPool(scope, config, stats)
         val cwsp = if (config.fallbackCfProxy) CfWsPool(scope, config, balancer, stats) else null
-        val h2p = if (config.h2Enabled) CfH2Pool(balancer, stats) else null
+        val h2p = if (config.h2Enabled) CfH2Pool(balancer, stats, tlsSplit = config.cfTlsSplit) else null
         wsPool = wp
         cfWorkerPool = cwp
         cfWsPool = cwsp
@@ -117,7 +126,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 "auto (${ProxyConstants.CFPROXY_DEFAULT_DOMAINS.size} domains)"
             }
             val h2Desc = if (h2p != null) " + H2 media" else ""
-            ProxyLogger.info("Cloudflare fallback включён: $cfDesc$h2Desc", routeBadge = "CF WS", essential = true)
+            val splitDesc = if (config.cfTlsSplit) " + TLS Split" else ""
+            ProxyLogger.info("Cloudflare fallback включён: $cfDesc$h2Desc$splitDesc", routeBadge = "CF WS", essential = true)
         }
         if (config.cfProxyWorkerDomains.isNotEmpty()) {
             ProxyLogger.info(
@@ -385,6 +395,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                     protoTag = hs.protoTag
                 )
                 if (!ok) {
+                    stats.routeFailures.incrementAndGet()
                     ProxyLogger.warn("[$label] DC$dc$mediaTag: все маршруты недоступны", dcBadge = dcBadge)
                 }
                 return
@@ -446,10 +457,18 @@ class TgWsProxyServer(val config: ProxyConfig) {
         }
 
         if (useCf) {
+            // If CF failed repeatedly on this network, try direct TCP first without stalling on CF
+            if (CfWebSocket.isCfInGlobalCooldown() && fallbackDst != null) {
+                if (tcpFallback(clientStream, fallbackDst, 443, relayInit, label, dcBadge, ctx)) {
+                    return true
+                }
+            }
+
             val h2 = cfH2Pool
-            if (isMedia && h2 != null && CfWebSocket.cfPrefersTls()) {
+            if (isMedia && h2 != null && !CfWebSocket.isCfInGlobalCooldown() && CfWebSocket.cfPrefersTls()) {
                 val channel = h2.open(dc, label)
                 if (channel != null) {
+                    CfWebSocket.recordCfSuccess()
                     stats.connectionsH2.incrementAndGet()
                     stats.connectionsCfProxy.incrementAndGet()
                     stats.recordRoute("CF H2")
@@ -457,9 +476,38 @@ class TgWsProxyServer(val config: ProxyConfig) {
                     return true
                 }
             }
+
+            // Fast path: pre-warmed CF WS socket ready immediately (0 ms)
+            val pooled = cfWsPool?.get(dc)
+            if (pooled != null) {
+                if (bridgeConnectedCfWs(clientStream, pooled.first, pooled.second, true, relayInit, label, dc, dcBadge, mediaTag, ctx, splitter)) {
+                    return true
+                }
+            }
+
+            // Happy Eyeballs: start CF WS immediately, and if CF doesn't connect within 1.8s (or fails early),
+            // race direct TCP in parallel so networks blocking CF connect smoothly without a 20s hang.
+            if (fallbackDst != null && !CfWebSocket.isCfInGlobalCooldown()) {
+                val winner = raceCfAndTcp(dc, fallbackDst, label, dcBadge)
+                if (winner != null) {
+                    return when (winner) {
+                        is FallbackWinner.CfWs -> {
+                            CfWebSocket.recordCfSuccess()
+                            bridgeConnectedCfWs(clientStream, winner.ws, winner.domain, false, relayInit, label, dc, dcBadge, mediaTag, ctx, splitter)
+                        }
+                        is FallbackWinner.DirectTcp -> {
+                            bridgeConnectedTcp(clientStream, winner.socket, fallbackDst, 443, relayInit, label, dcBadge, ctx)
+                        }
+                    }
+                }
+                CfWebSocket.recordCfFailure()
+                return false
+            }
+
             if (cfProxyFallback(clientStream, relayInit, label, dc, dcBadge, mediaTag, ctx, splitter)) {
                 return true
             }
+            CfWebSocket.recordCfFailure()
         }
 
         if (fallbackDst != null) {
@@ -469,6 +517,194 @@ class TgWsProxyServer(val config: ProxyConfig) {
         }
 
         return false
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun raceCfAndTcp(
+        dc: Int,
+        fallbackDst: String,
+        label: String,
+        dcBadge: String
+    ): FallbackWinner? = coroutineScope {
+        val secure = !config.disableSecure
+        val candidates = balancer.getDomainsForDc(dc).map { base -> base to "kws$dc.$base" }
+        val cfFailedEarly = CompletableDeferred<Unit>()
+
+        val cfDeferred = async(Dispatchers.IO) {
+            if (candidates.isEmpty()) {
+                cfFailedEarly.complete(Unit)
+                return@async null
+            }
+            val res = CfWebSocket.connectCfDomains(
+                candidates = candidates,
+                label = label,
+                dcBadge = dcBadge,
+                secure = secure,
+                path = ProxyConstants.WS_PATH,
+                timeoutMs = 8_000L,
+                bufferSize = config.bufferSize,
+                splitClientHello = config.cfTlsSplit
+            )
+            if (res == null) {
+                cfFailedEarly.complete(Unit)
+                null
+            } else {
+                FallbackWinner.CfWs(res.first, res.second)
+            }
+        }
+
+        val tcpDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(HAPPY_EYEBALLS_DELAY_MS) {
+                cfFailedEarly.await()
+            }
+            val sock = openDirectTcpSocket(fallbackDst, 443, label, dcBadge) ?: return@async null
+            FallbackWinner.DirectTcp(sock)
+        }
+
+        fun closeWinner(w: FallbackWinner?) {
+            when (w) {
+                is FallbackWinner.CfWs -> w.ws.closeNow()
+                is FallbackWinner.DirectTcp -> runCatching { w.socket.close() }
+                null -> Unit
+            }
+        }
+
+        val firstPair = select<Pair<Boolean, FallbackWinner?>> {
+            cfDeferred.onAwait { true to it }
+            tcpDeferred.onAwait { false to it }
+        }
+        val (cfFinishedFirst, firstResult) = firstPair
+        val otherDeferred = if (cfFinishedFirst) tcpDeferred else cfDeferred
+
+        if (firstResult != null) {
+            if (firstResult is FallbackWinner.DirectTcp) {
+                CfWebSocket.recordCfFailure()
+            }
+            otherDeferred.cancel()
+            otherDeferred.invokeOnCompletion {
+                if (!otherDeferred.isCancelled) {
+                    runCatching { closeWinner(otherDeferred.getCompleted()) }
+                }
+            }
+            return@coroutineScope firstResult
+        }
+
+        otherDeferred.await()
+    }
+
+    private suspend fun bridgeConnectedCfWs(
+        clientStream: ClientStream,
+        ws: RawWebSocket,
+        chosenDomain: String,
+        wasPooled: Boolean,
+        relayInit: ByteArray,
+        label: String,
+        dc: Int,
+        dcBadge: String,
+        mediaTag: String,
+        ctx: CryptoCtx,
+        splitter: MsgSplitter?
+    ): Boolean {
+        if (wasPooled) {
+            ProxyLogger.info("[$label] DC$dc$mediaTag -> CF WS pool ($chosenDomain)", dcBadge = dcBadge, routeBadge = "CF WS")
+        } else {
+            if (chosenDomain.isNotEmpty() && balancer.updateDomainForDc(dc, chosenDomain)) {
+                ProxyLogger.info("[$label] Активный CF домен для DC$dc -> $chosenDomain", dcBadge = dcBadge, routeBadge = "CF WS")
+            } else {
+                ProxyLogger.info("[$label] DC$dc$mediaTag -> CF WS ($chosenDomain)", dcBadge = dcBadge, routeBadge = "CF WS")
+            }
+            cfWsPool?.warmDc(dc)
+        }
+
+        return try {
+            stats.connectionsCfProxy.incrementAndGet()
+            stats.recordRoute("CF WS")
+            ws.sendInit(relayInit)
+            bridgeWsReencrypt(
+                clientStream = clientStream,
+                ws = ws,
+                label = label,
+                ctx = ctx,
+                dcBadge = dcBadge,
+                routeBadge = "CF WS",
+                splitter = splitter
+            )
+            true
+        } catch (e: Exception) {
+            runCatching { ws.close() }
+            ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
+            false
+        }
+    }
+
+    private suspend fun openDirectTcpSocket(
+        dst: String,
+        port: Int,
+        label: String,
+        dcBadge: String
+    ): Socket? = withContext(Dispatchers.IO) {
+        val key = dst to port
+        val now = monoMs()
+        if (key in tcpConnecting || now < (tcpRetryAfterMs[key] ?: 0L)) {
+            ProxyLogger.debug("[$label] TCP fallback to $dst:$port skipped (backoff)", dcBadge = dcBadge, routeBadge = "TCP")
+            return@withContext null
+        }
+
+        if (!tcpConnecting.add(key)) return@withContext null
+        try {
+            val sock = Socket()
+            RawWebSocket.configureSocket(sock, config.bufferSize, soTimeoutMs = 6_000)
+            try {
+                sock.connect(InetSocketAddress(dst, port), 6_000)
+                sock.soTimeout = 0
+                tcpFailures.remove(key)
+                tcpRetryAfterMs.remove(key)
+                sock
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                val failures = (tcpFailures[key] ?: 0) + 1
+                tcpFailures[key] = failures
+                val delayMs = min(
+                    (TCP_BACKOFF_INITIAL_MS * 2.0.pow(min(failures - 1, 7))).toLong(),
+                    TCP_BACKOFF_MAX_MS
+                )
+                tcpRetryAfterMs[key] = monoMs() + delayMs
+                ProxyLogger.warn(
+                    "[$label] TCP fallback $dst:$port failed: ${e.message}; retry in ${delayMs / 1000}s",
+                    dcBadge = dcBadge,
+                    routeBadge = "TCP"
+                )
+                null
+            }
+        } finally {
+            tcpConnecting.remove(key)
+        }
+    }
+
+    private suspend fun bridgeConnectedTcp(
+        clientStream: ClientStream,
+        remote: Socket,
+        dst: String,
+        port: Int,
+        relayInit: ByteArray,
+        label: String,
+        dcBadge: String,
+        ctx: CryptoCtx
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            ProxyLogger.info("[$label] $dcBadge -> TCP fallback ($dst:$port)", dcBadge = dcBadge, routeBadge = "TCP")
+            remote.getOutputStream().write(relayInit)
+            remote.getOutputStream().flush()
+            stats.connectionsTcpFallback.incrementAndGet()
+            stats.recordRoute("TCP")
+            bridgeTcpReencrypt(clientStream, remote, ctx)
+            true
+        } catch (e: Exception) {
+            ProxyLogger.warn("[$label] TCP fallback init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "TCP")
+            false
+        } finally {
+            runCatching { remote.close() }
+        }
     }
 
     private suspend fun cfWorkerFallback(
@@ -547,7 +783,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 secure = secure,
                 path = ProxyConstants.WS_PATH,
                 timeoutMs = 10_000L,
-                bufferSize = config.bufferSize
+                bufferSize = config.bufferSize,
+                splitClientHello = config.cfTlsSplit
             )
         } ?: return false
 

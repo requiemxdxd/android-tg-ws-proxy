@@ -202,6 +202,7 @@ data class ProxyConfig(
     val cfProxyWorkerDomains: List<String> = emptyList(),
     val cfProxyH2Media: Boolean = true,
     val disableSecure: Boolean = false,
+    val cfTlsSplit: Boolean = false,
     val fakeTlsDomain: String = "",
     val proxyProtocol: Boolean = false,
     val forceTestDc: Boolean = false,
@@ -254,6 +255,7 @@ class ProxyStats {
     val connectionsBad = AtomicLong(0)
     val connectionsMasked = AtomicLong(0)
     val wsErrors = AtomicLong(0)
+    val routeFailures = AtomicLong(0)
     val bytesUp = AtomicLong(0)
     val bytesDown = AtomicLong(0)
     val poolHits = AtomicLong(0)
@@ -289,6 +291,7 @@ class ProxyStats {
         connectionsBad.set(0)
         connectionsMasked.set(0)
         wsErrors.set(0)
+        routeFailures.set(0)
         bytesUp.set(0)
         bytesDown.set(0)
         poolHits.set(0)

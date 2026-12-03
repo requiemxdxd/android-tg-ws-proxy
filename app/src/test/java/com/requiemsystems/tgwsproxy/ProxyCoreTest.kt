@@ -3,6 +3,7 @@ package com.requiemsystems.tgwsproxy
 import com.requiemsystems.tgwsproxy.core.AesCtrStream
 import com.requiemsystems.tgwsproxy.core.AppUpdater
 import com.requiemsystems.tgwsproxy.core.CfH2Pool
+import com.requiemsystems.tgwsproxy.core.CfWebSocket
 import com.requiemsystems.tgwsproxy.core.FakeTls
 import com.requiemsystems.tgwsproxy.core.MsgSplitter
 import com.requiemsystems.tgwsproxy.core.MtProtoCrypto
@@ -11,6 +12,8 @@ import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.ProxyStats
 import com.requiemsystems.tgwsproxy.core.RawWebSocket
+import com.requiemsystems.tgwsproxy.core.TlsSplitRelay
+import com.requiemsystems.tgwsproxy.core.TlsSplitSocket
 import com.requiemsystems.tgwsproxy.core.hexToBytes
 import com.requiemsystems.tgwsproxy.core.randomBytes
 import com.requiemsystems.tgwsproxy.core.sha256
@@ -269,5 +272,120 @@ class ProxyCoreTest {
         assertFalse(AppUpdater.isNewerVersion("v1.0.4", "1.0.5"))
         assertFalse(AppUpdater.isNewerVersion("1.0", "1.0.0"))
         assertFalse(AppUpdater.isNewerVersion("", "1.0.5"))
+    }
+
+    private fun buildSyntheticTlsClientHello(sniHost: String): ByteArray {
+        val hostBytes = sniHost.toByteArray(Charsets.US_ASCII)
+        val sniEntryLen = 1 + 2 + hostBytes.size
+        val sniExtData = java.io.ByteArrayOutputStream().apply {
+            write((sniEntryLen ushr 8) and 0xFF)
+            write(sniEntryLen and 0xFF)
+            write(0x00) // host_name
+            write((hostBytes.size ushr 8) and 0xFF)
+            write(hostBytes.size and 0xFF)
+            write(hostBytes)
+        }.toByteArray()
+
+        val extensions = java.io.ByteArrayOutputStream().apply {
+            write(0x00); write(0x00) // ext type: server_name
+            write((sniExtData.size ushr 8) and 0xFF)
+            write(sniExtData.size and 0xFF)
+            write(sniExtData)
+        }.toByteArray()
+
+        val body = java.io.ByteArrayOutputStream().apply {
+            write(0x03); write(0x03) // TLS 1.2
+            write(ByteArray(32) { 0x42 }) // random
+            write(0x00) // session_id len
+            write(0x00); write(0x02); write(0x13); write(0x01) // cipher suites
+            write(0x01); write(0x00) // compression
+            write((extensions.size ushr 8) and 0xFF)
+            write(extensions.size and 0xFF)
+            write(extensions)
+        }.toByteArray()
+
+        val hs = java.io.ByteArrayOutputStream().apply {
+            write(0x01) // ClientHello
+            write((body.size ushr 16) and 0xFF)
+            write((body.size ushr 8) and 0xFF)
+            write(body.size and 0xFF)
+            write(body)
+        }.toByteArray()
+
+        return java.io.ByteArrayOutputStream().apply {
+            write(0x16); write(0x03); write(0x01)
+            write((hs.size ushr 8) and 0xFF)
+            write(hs.size and 0xFF)
+            write(hs)
+        }.toByteArray()
+    }
+
+    @Test
+    fun testTlsClientHelloSplitOffsetAndRelayIntegrity() {
+        val host = "kws2.pclead.co.uk"
+        val clientHello = buildSyntheticTlsClientHello(host)
+        val splitPos = TlsSplitRelay.findClientHelloSplitOffset(clientHello, clientHello.size)
+
+        val hostIdx = String(clientHello, Charsets.ISO_8859_1).indexOf(host)
+        assertTrue("SNI host should be present", hostIdx > 40)
+        assertTrue(
+            "Split offset ($splitPos) must fall strictly inside SNI hostname [$hostIdx..${hostIdx + host.length})",
+            splitPos in (hostIdx + 1) until (hostIdx + host.length)
+        )
+        assertEquals(-1, TlsSplitRelay.findClientHelloSplitOffset("GET / HTTP/1.1".toByteArray(), 14))
+
+        // End-to-end loopback relay test: verify ClientHello arrives split cleanly and reply echoes back
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val chunks = mutableListOf<Int>()
+            val received = java.io.ByteArrayOutputStream()
+            val serverThread = Thread {
+                server.accept().use { peer ->
+                    peer.soTimeout = 3_000
+                    val inp = peer.getInputStream()
+                    val buf = ByteArray(2048)
+                    while (received.size() < clientHello.size) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        chunks.add(n)
+                        received.write(buf, 0, n)
+                    }
+                    peer.getOutputStream().write("SERVER_HELLO_OK".toByteArray())
+                    peer.getOutputStream().flush()
+                }
+            }
+            serverThread.start()
+
+            TlsSplitSocket(32 * 1024).use { client ->
+                client.soTimeout = 3_000
+                client.connect(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), server.localPort), 3_000)
+                client.getOutputStream().write(clientHello)
+                client.getOutputStream().flush()
+
+                val reply = ByteArray(15)
+                var readTotal = 0
+                while (readTotal < reply.size) {
+                    val n = client.getInputStream().read(reply, readTotal, reply.size - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                assertEquals("SERVER_HELLO_OK", String(reply, 0, readTotal))
+            }
+            serverThread.join(3_000)
+            assertArrayEquals(clientHello, received.toByteArray())
+            assertTrue("Expected ClientHello to arrive in >= 2 chunks, got $chunks", chunks.size >= 2)
+        }
+    }
+
+    @Test
+    fun testCfGlobalCooldownLifecycle() {
+        CfWebSocket.resetTimeouts()
+        assertFalse(CfWebSocket.isCfInGlobalCooldown())
+        CfWebSocket.recordCfFailure()
+        CfWebSocket.recordCfFailure()
+        assertFalse(CfWebSocket.isCfInGlobalCooldown())
+        CfWebSocket.recordCfFailure()
+        assertTrue(CfWebSocket.isCfInGlobalCooldown())
+        CfWebSocket.recordCfSuccess()
+        assertFalse(CfWebSocket.isCfInGlobalCooldown())
     }
 }

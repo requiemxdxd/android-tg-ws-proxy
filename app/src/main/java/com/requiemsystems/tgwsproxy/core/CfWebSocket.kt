@@ -165,19 +165,49 @@ class CfDomainManager(
 
 object CfWebSocket {
     private const val CF_TIMEOUT_COOLDOWN_MS = 30_000L
-    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(2_500L, 2_500L, 4_000L, 5_000L, 8_000L)
+    private const val CF_GLOBAL_COOLDOWN_MS = 60_000L
+    private const val CF_FAILURE_THRESHOLD = 3
+    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(2_000L, 2_000L, 3_000L, 4_000L)
 
     private val cfTimeoutUntil = ConcurrentHashMap<Pair<String, Boolean>, Long>()
     private val tlsSuccessCount = AtomicInteger(0)
     private val noTlsSuccessCount = AtomicInteger(0)
+    private val consecutiveCfFailures = AtomicInteger(0)
+    @Volatile
+    private var cfGlobalCooldownUntilMs: Long = 0L
 
     fun resetTimeouts() {
         cfTimeoutUntil.clear()
         tlsSuccessCount.set(0)
         noTlsSuccessCount.set(0)
+        consecutiveCfFailures.set(0)
+        cfGlobalCooldownUntilMs = 0L
     }
 
     fun cfPrefersTls(): Boolean = tlsSuccessCount.get() >= noTlsSuccessCount.get()
+
+    fun isCfInGlobalCooldown(): Boolean = nowMonotonicMs() < cfGlobalCooldownUntilMs
+
+    fun recordCfSuccess() {
+        consecutiveCfFailures.set(0)
+        cfGlobalCooldownUntilMs = 0L
+    }
+
+    fun recordCfFailure() {
+        val count = consecutiveCfFailures.incrementAndGet()
+        if (count >= CF_FAILURE_THRESHOLD) {
+            val now = nowMonotonicMs()
+            val wasInCooldown = now < cfGlobalCooldownUntilMs
+            cfGlobalCooldownUntilMs = now + CF_GLOBAL_COOLDOWN_MS
+            if (!wasInCooldown) {
+                ProxyLogger.info(
+                    "Cloudflare недоступен в текущей сети ($count сбоев подряд) — приоритет прямого маршрута на ${CF_GLOBAL_COOLDOWN_MS / 1000}с",
+                    routeBadge = "CF WS",
+                    essential = true
+                )
+            }
+        }
+    }
 
     fun cfTlsInCooldown(baseDomain: String): Boolean {
         val retryAt = cfTimeoutUntil[baseDomain to true] ?: return false
@@ -193,7 +223,8 @@ object CfWebSocket {
         secure: Boolean,
         path: String = ProxyConstants.WS_PATH,
         timeoutMs: Long = 10_000L,
-        bufferSize: Int = 256 * 1024
+        bufferSize: Int = 256 * 1024,
+        splitClientHello: Boolean = false
     ): Pair<RawWebSocket, String>? {
         val domains = candidates.toMutableList()
         val retrySingleDomain = secure && domains.size == 1
@@ -229,6 +260,7 @@ object CfWebSocket {
                     timeoutMs = attemptTimeout,
                     path = path,
                     secure = useTls,
+                    splitClientHello = useTls && splitClientHello,
                     bufferSize = bufferSize
                 )
             } catch (e: Exception) {
@@ -269,6 +301,7 @@ object CfWebSocket {
 
             cfTimeoutUntil.remove(key)
             if (ws != null) {
+                recordCfSuccess()
                 if (useTls) {
                     tlsSuccessCount.incrementAndGet()
                 } else {

@@ -69,6 +69,7 @@ object ProxyController {
             cfProxyWorkerDomains = workerDomains,
             cfProxyH2Media = snap.cfH2MediaEnabled,
             disableSecure = snap.disableSecure,
+            cfTlsSplit = snap.cfTlsSplit,
             fakeTlsDomain = snap.fakeTlsDomain.trim(),
             proxyProtocol = false,
             forceTestDc = false,
