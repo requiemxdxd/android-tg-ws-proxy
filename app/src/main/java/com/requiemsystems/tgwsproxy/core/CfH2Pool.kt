@@ -190,7 +190,8 @@ class CfH2Pool(
             channel: HttpChannel,
             ctx: CryptoCtx,
             protoTag: ByteArray,
-            stats: ProxyStats
+            stats: ProxyStats,
+            onBytesTransferred: (Int) -> Unit = {}
         ) = coroutineScope {
             suspend fun writeNative(plainPacket: ByteArray) {
                 val enc = ctx.cltEnc.update(plainPacket)
@@ -201,6 +202,7 @@ class CfH2Pool(
                 try {
                     while (isActive) {
                         val (body, quick) = readPacket(clientStream, ctx.cltDec, protoTag)
+                        onBytesTransferred(body.size)
                         channel.send(body, quick = quick, replay = false)
                     }
                 } catch (_: EOFException) {
@@ -216,6 +218,7 @@ class CfH2Pool(
                         val encoded = encodeReply(replyBody, protoTag)
                         writeNative(encoded)
                         stats.bytesDown.addAndGet(replyBody.size.toLong())
+                        onBytesTransferred(replyBody.size)
                     } finally {
                         channel.markDelivering(false)
                     }

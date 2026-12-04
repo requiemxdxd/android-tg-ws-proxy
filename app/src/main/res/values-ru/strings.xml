@@ -169,6 +169,8 @@
     <string name="help_fake_tls_text">Оборачивает локальный handshake в профиль TLS 1.3. Для локального подключения на телефоне можно оставить пустым (dd-секрет).</string>
     <string name="help_network_title">Переключение Wi-Fi и мобильной сети</string>
     <string name="help_network_text">Сервис автоматически сбрасывает протухшие пулы, DNS-кэш и кулдауны маршрутов при смене сети.</string>
+    <string name="help_battery_title">Максимальная автономность в фоне</string>
+    <string name="help_battery_text">При выключенном экране прокси сам усыпляет фоновые пулы и таймеры. Для минимального расхода батареи в Telegram / exteraGram зайдите в «Настройки → Уведомления и звуки» и отключите «Фоновую службу / Постоянное соединение», оставив пуши через Google (FCM).</string>
 
     <!-- Сервис, уведомления и плитка -->
     <string name="notification_channel_name">Фоновая служба прокси</string>

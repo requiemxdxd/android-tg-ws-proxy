@@ -50,6 +50,7 @@ class TgWsProxyServer(
         // Screen-aware Idle Mode & Event-Driven Anti-Freeze Watchdog thresholds
         private const val IDLE_MODE_THRESHOLD_MS = 30_000L
         private const val SCREEN_OFF_SLEEP_DELAY_MS = 60_000L
+        private const val SUBSTANTIVE_CHUNK_BYTES = 1024
         private const val IDLE_WAKEUP_THRESHOLD_MS = 25_000L
         private const val WS_FIRST_REPLY_TIMEOUT_MS = 5_500L
         private const val WS_POST_IDLE_GAP_MS = 20_000L
@@ -86,6 +87,7 @@ class TgWsProxyServer(
     private var screenOffSleepJob: Job? = null
 
     private val lastActivityMonoMs = AtomicLong(0L)
+    private val lastSubstantiveTrafficMonoMs = AtomicLong(0L)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -115,22 +117,31 @@ class TgWsProxyServer(
 
     private fun shouldPauseBackgroundPools(): Boolean = !screenOn || isTrafficIdle()
 
-    private fun markTrafficActivity(now: Long = monoMs()) {
+    private fun markTrafficActivity(bytes: Int = SUBSTANTIVE_CHUNK_BYTES, now: Long = monoMs()) {
         lastActivityMonoMs.set(now)
+        // While screen is OFF, ignore tiny (< 1 KB) MTProto keepalive pings for the sleep countdown
+        // so background keepalives never prevent suspendForSleep(), while real video/audio transfers do.
+        if (screenOn || bytes >= SUBSTANTIVE_CHUNK_BYTES) {
+            lastSubstantiveTrafficMonoMs.set(now)
+        }
     }
 
     /**
      * Called on Intent.ACTION_SCREEN_OFF:
-     * Once traffic has been quiet for 60s with screen off, stops all background pool rotations,
-     * closes idle sockets and evicts idle H2 lanes so CPU & radio enter deep sleep (0 wakeups).
+     * Once substantive byte transfer (>= 1 KB chunks, e.g. video/audio downloads) has been quiet
+     * for 60s with screen off, stops all background pool rotations, closes idle sockets and evicts
+     * idle H2 lanes so CPU & radio enter deep sleep (active client streams are untouched).
      */
     fun onScreenOff() {
         if (stopping) return
         screenOn = false
+        val offAt = monoMs()
+        lastSubstantiveTrafficMonoMs.compareAndSet(0L, offAt)
         screenOffSleepJob?.cancel()
         screenOffSleepJob = scope.launch(Dispatchers.IO) {
             while (isActive && !stopping && !screenOn) {
-                val idleFor = monoMs() - lastActivityMonoMs.get()
+                val lastReal = maxOf(offAt, lastSubstantiveTrafficMonoMs.get())
+                val idleFor = monoMs() - lastReal
                 val remaining = SCREEN_OFF_SLEEP_DELAY_MS - idleFor
                 if (remaining > 0L) {
                     delay(remaining)
@@ -687,7 +698,9 @@ class TgWsProxyServer(
                     stats.connectionsH2.incrementAndGet()
                     stats.connectionsCfProxy.incrementAndGet()
                     stats.recordRoute("CF H2")
-                    CfH2Pool.bridgeH2(clientStream, channel, ctx, protoTag, stats)
+                    CfH2Pool.bridgeH2(clientStream, channel, ctx, protoTag, stats) { bytes ->
+                        markTrafficActivity(bytes = bytes)
+                    }
                     return true
                 }
             }
@@ -1155,7 +1168,7 @@ class TgWsProxyServer(
                         break
                     }
                     val now = monoMs()
-                    markTrafficActivity(now)
+                    markTrafficActivity(bytes = n, now = now)
                     val wasFirstUp = firstUpAtMs.compareAndSet(0L, now)
                     lastUpAtMs.set(now)
                     stats.bytesUp.addAndGet(n.toLong())
@@ -1219,8 +1232,8 @@ class TgWsProxyServer(
                         closeReason.compareAndSet("normal", "upstream: ws_close")
                         break
                     }
-                    markTrafficActivity()
                     val n = data.size
+                    markTrafficActivity(bytes = n)
                     stats.bytesDown.addAndGet(n.toLong())
                     downBytes += n
                     downPackets.incrementAndGet()
@@ -1392,7 +1405,7 @@ class TgWsProxyServer(
                     val n = clientStream.read(buf)
                     if (n <= 0) break
                     val now = monoMs()
-                    markTrafficActivity(now)
+                    markTrafficActivity(bytes = n, now = now)
                     val wasFirst = firstUpAtMs.compareAndSet(0L, now)
                     lastUpAtMs.set(now)
                     if (wasFirst || (now - lastDownAtMs.get()) >= WS_POST_IDLE_GAP_MS) {
@@ -1415,7 +1428,7 @@ class TgWsProxyServer(
                     val n = remoteIn.read(buf)
                     if (n <= 0) break
                     val now = monoMs()
-                    markTrafficActivity(now)
+                    markTrafficActivity(bytes = n, now = now)
                     lastDownAtMs.set(now)
                     downBytes.addAndGet(n.toLong())
                     stats.bytesDown.addAndGet(n.toLong())

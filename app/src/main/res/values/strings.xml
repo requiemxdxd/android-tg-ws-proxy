@@ -169,6 +169,8 @@
     <string name="help_fake_tls_text">Wraps the local MTProto handshake in a TLS 1.3 ClientHello/ServerHello profile. Leave empty for standard dd-secret local links.</string>
     <string name="help_network_title">Wi-Fi and mobile switching</string>
     <string name="help_network_text">Active network callbacks flush stale pools, DNS entries and route cooldowns automatically on network transitions.</string>
+    <string name="help_battery_title">Maximum battery life in sleep</string>
+    <string name="help_battery_text">When the screen is off, TG WS Proxy pauses background pools and timers automatically. For the lowest idle drain, in Telegram / exteraGram open Settings → Notifications and Sounds and disable Keep-Alive / Background Connection so pushes arrive via Google FCM.</string>
 
     <!-- Service, Notifications & Tile -->
     <string name="notification_channel_name">Proxy background service</string>

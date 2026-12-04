@@ -325,6 +325,8 @@ fun AboutScreen(
                 HelpBlock(stringResource(R.string.help_fake_tls_title), stringResource(R.string.help_fake_tls_text))
                 HorizontalDivider(color = hairlineColor())
                 HelpBlock(stringResource(R.string.help_network_title), stringResource(R.string.help_network_text))
+                HorizontalDivider(color = hairlineColor())
+                HelpBlock(stringResource(R.string.help_battery_title), stringResource(R.string.help_battery_text))
                 Spacer(modifier = Modifier.height(4.dp))
                 Button(
                     onClick = { showHelpSheet = false },
