@@ -12,15 +12,37 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
+enum class TlsSplitMode(val prefValue: String, val shortLabel: String) {
+    AUTO("auto", "Авто"),
+    OFF("off", "Выкл"),
+    TLS_RECORD("tlsrec", "TLS-rec"),
+    SNI("sni", "SNI"),
+    HEADER_2B("2b", "2B");
+
+    val isSplitting: Boolean
+        get() = this == TLS_RECORD || this == SNI || this == HEADER_2B
+
+    companion object {
+        fun fromPref(raw: String?): TlsSplitMode = when (raw?.trim()?.lowercase()) {
+            "off", "false", "none" -> OFF
+            "tlsrec", "record", "tls_record" -> TLS_RECORD
+            "sni", "true" -> SNI
+            "2b", "header", "header_2b" -> HEADER_2B
+            else -> AUTO
+        }
+    }
+}
+
 /**
- * Splits the first outgoing TLS ClientHello record into two separate TCP segments
- * (with `TCP_NODELAY` and a short flush gap) via a real loopback `Socket` relay.
+ * Splits the first outgoing TLS ClientHello record via a real loopback `Socket` relay:
+ * - [TlsSplitMode.TLS_RECORD]: fragments the single ClientHello handshake into two valid
+ *   RFC-compliant TLS records (`0x16 0x03 ...`) right inside the SNI hostname — immune to
+ *   TCP coalescing/NAT reassembly and effective against single-record DPI parsers.
+ * - [TlsSplitMode.SNI]: splits the TCP stream inside the SNI hostname with `TCP_NODELAY` + 4ms pause.
+ * - [TlsSplitMode.HEADER_2B]: splits after byte 2 of the TLS record header (`split-pos=2`).
  *
- * Why a loopback relay instead of wrapping `Socket.getOutputStream()`:
- * Android's Conscrypt (BoringSSL) `SSLSocket` operates directly on the underlying
- * socket's native `FileDescriptor` via JNI and bypasses Java `OutputStream` wrappers.
- * Extending `Socket` and calling `super.connect(loopback)` gives Conscrypt a genuine
- * kernel `FileDescriptor` while letting Kotlin split the ClientHello on the wire for
+ * Extending `Socket` and calling `super.connect(loopback)` gives Android Conscrypt (BoringSSL)
+ * a real kernel `FileDescriptor` so JNI TLS handshakes always pass through the splitter for
  * both `RawWebSocket` and `OkHttp` (`CfH2Pool`).
  */
 object TlsSplitRelay {
@@ -35,13 +57,11 @@ object TlsSplitRelay {
     }
 
     /**
-     * Parses a TLS Handshake ClientHello record and returns a byte offset right inside
-     * the SNI hostname extension (`0x0000`) so stateless/single-packet SNI filters see
-     * neither the full hostname in segment 1 nor a TLS record header in segment 2.
+     * Parses a TLS Handshake ClientHello record and returns a byte offset strictly inside
+     * the SNI hostname extension (`0x0000`).
      *
      * Returns `-1` if [buf] does not start with a TLS ClientHello record.
-     * Falls back to offset `2` (splitting inside the 5-byte TLS record header) if SNI
-     * cannot be located within the captured bytes.
+     * Falls back to offset `2` if SNI cannot be located inside [len] bytes.
      */
     fun findClientHelloSplitOffset(buf: ByteArray, len: Int): Int {
         if (len < 6) return -1
@@ -56,22 +76,18 @@ object TlsSplitRelay {
         var pos = 43
         if (pos >= len) return 2
 
-        // session_id
         val sessionIdLen = buf[pos].toInt() and 0xFF
         pos += 1 + sessionIdLen
         if (pos + 2 > len) return 2
 
-        // cipher_suites
         val cipherSuitesLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
         pos += 2 + cipherSuitesLen
         if (pos + 1 > len) return 2
 
-        // compression_methods
         val compressionLen = buf[pos].toInt() and 0xFF
         pos += 1 + compressionLen
         if (pos + 2 > len) return 2
 
-        // extensions length
         val extensionsLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
         pos += 2
         val extensionsEnd = minOf(len, pos + extensionsLen)
@@ -83,7 +99,6 @@ object TlsSplitRelay {
             if (pos + extLen > extensionsEnd) break
 
             if (extType == 0x0000 && extLen >= 5) {
-                // server_name_list_len (2) + name_type (1, 0x00=host_name) + host_name_len (2)
                 val nameType = buf[pos + 2].toInt() and 0xFF
                 val hostLen = ((buf[pos + 3].toInt() and 0xFF) shl 8) or (buf[pos + 4].toInt() and 0xFF)
                 val hostStart = pos + 5
@@ -97,10 +112,57 @@ object TlsSplitRelay {
         return 2
     }
 
-    internal fun startBridge(localPeer: Socket, upstream: Socket) {
+    /**
+     * Fragments a single TLS ClientHello record into two valid TLS records split inside SNI.
+     * Returns `Pair(firstRecordBytes, secondRecordAndTailBytes)`, or `null` if [buf] is not
+     * a complete single ClientHello record.
+     */
+    fun splitIntoTwoTlsRecords(buf: ByteArray, len: Int): Pair<ByteArray, ByteArray>? {
+        if (len < 10) return null
+        val contentType = buf[0].toInt() and 0xFF
+        val verMajor = buf[1].toInt() and 0xFF
+        val verMinor = buf[2].toInt() and 0xFF
+        val handshakeType = buf[5].toInt() and 0xFF
+        if (contentType != 0x16 || verMajor != 0x03 || handshakeType != 0x01) {
+            return null
+        }
+        val recordLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+        val recordEnd = 5 + recordLen
+        if (recordLen < 8 || recordEnd > len) return null
+
+        val sniOffset = findClientHelloSplitOffset(buf, recordEnd)
+        val splitOffset = if (sniOffset in 6 until recordEnd) sniOffset else (5 + recordLen / 2)
+        val payload1Len = splitOffset - 5
+        val payload2Len = recordLen - payload1Len
+        if (payload1Len <= 0 || payload2Len <= 0) return null
+
+        val rec1 = ByteArray(5 + payload1Len)
+        rec1[0] = 0x16
+        rec1[1] = verMajor.toByte()
+        rec1[2] = verMinor.toByte()
+        rec1[3] = ((payload1Len ushr 8) and 0xFF).toByte()
+        rec1[4] = (payload1Len and 0xFF).toByte()
+        System.arraycopy(buf, 5, rec1, 5, payload1Len)
+
+        val tailLen = len - recordEnd
+        val rec2 = ByteArray(5 + payload2Len + tailLen)
+        rec2[0] = 0x16
+        rec2[1] = verMajor.toByte()
+        rec2[2] = verMinor.toByte()
+        rec2[3] = ((payload2Len ushr 8) and 0xFF).toByte()
+        rec2[4] = (payload2Len and 0xFF).toByte()
+        System.arraycopy(buf, splitOffset, rec2, 5, payload2Len)
+        if (tailLen > 0) {
+            System.arraycopy(buf, recordEnd, rec2, 5 + payload2Len, tailLen)
+        }
+
+        return rec1 to rec2
+    }
+
+    internal fun startBridge(localPeer: Socket, upstream: Socket, mode: TlsSplitMode) {
         relayPool.execute {
             try {
-                relayClientToUpstream(localPeer.getInputStream(), upstream.getOutputStream())
+                relayClientToUpstream(localPeer.getInputStream(), upstream.getOutputStream(), mode)
             } catch (_: Throwable) {
             } finally {
                 runCatching { upstream.close() }
@@ -118,28 +180,61 @@ object TlsSplitRelay {
         }
     }
 
-    private fun relayClientToUpstream(input: InputStream, output: OutputStream) {
+    private fun pauseBetweenChunks() {
+        try {
+            Thread.sleep(SPLIT_PAUSE_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun relayClientToUpstream(input: InputStream, output: OutputStream, mode: TlsSplitMode) {
         val buf = ByteArray(COPY_BUF_SIZE)
         val firstRead = input.read(buf)
         if (firstRead <= 0) return
 
-        val splitAt = findClientHelloSplitOffset(buf, firstRead)
-        if (splitAt in 1 until firstRead) {
-            output.write(buf, 0, splitAt)
-            output.flush()
-            try {
-                Thread.sleep(SPLIT_PAUSE_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        when (mode) {
+            TlsSplitMode.TLS_RECORD -> {
+                val pair = splitIntoTwoTlsRecords(buf, firstRead)
+                if (pair != null) {
+                    output.write(pair.first)
+                    output.flush()
+                    pauseBetweenChunks()
+                    output.write(pair.second)
+                    output.flush()
+                } else {
+                    writeTcpSplit(buf, firstRead, findClientHelloSplitOffset(buf, firstRead), output)
+                }
             }
-            output.write(buf, splitAt, firstRead - splitAt)
-            output.flush()
-        } else {
-            output.write(buf, 0, firstRead)
-            output.flush()
+            TlsSplitMode.HEADER_2B -> {
+                val isClientHello = findClientHelloSplitOffset(buf, firstRead) > 0
+                val splitAt = if (isClientHello && firstRead > 2) 2 else -1
+                writeTcpSplit(buf, firstRead, splitAt, output)
+            }
+            TlsSplitMode.SNI -> {
+                val splitAt = findClientHelloSplitOffset(buf, firstRead)
+                writeTcpSplit(buf, firstRead, splitAt, output)
+            }
+            TlsSplitMode.OFF, TlsSplitMode.AUTO -> {
+                output.write(buf, 0, firstRead)
+                output.flush()
+            }
         }
 
         relayTransparent(input, output, buf)
+    }
+
+    private fun writeTcpSplit(buf: ByteArray, len: Int, splitAt: Int, output: OutputStream) {
+        if (splitAt in 1 until len) {
+            output.write(buf, 0, splitAt)
+            output.flush()
+            pauseBetweenChunks()
+            output.write(buf, splitAt, len - splitAt)
+            output.flush()
+        } else {
+            output.write(buf, 0, len)
+            output.flush()
+        }
     }
 
     private fun relayTransparent(
@@ -156,7 +251,10 @@ object TlsSplitRelay {
     }
 }
 
-class TlsSplitSocket(private val bufferSize: Int = 256 * 1024) : Socket() {
+class TlsSplitSocket(
+    private val mode: TlsSplitMode = TlsSplitMode.SNI,
+    private val bufferSize: Int = 256 * 1024
+) : Socket() {
     @Volatile
     private var upstream: Socket? = null
     @Volatile
@@ -174,7 +272,6 @@ class TlsSplitSocket(private val bufferSize: Int = 256 * 1024) : Socket() {
         RawWebSocket.configureSocket(up, bufferSize, soTimeoutMs = timeout.coerceAtLeast(0))
         try {
             up.connect(remoteAddr, timeout)
-            // Keep long-lived relayed streams open; read timeouts are enforced on the client SSLSocket.
             up.soTimeout = 0
             upstream = up
 
@@ -187,7 +284,7 @@ class TlsSplitSocket(private val bufferSize: Int = 256 * 1024) : Socket() {
                 val peer = srv.accept()
                 RawWebSocket.configureSocket(peer, bufferSize, soTimeoutMs = 0)
                 localPeer = peer
-                TlsSplitRelay.startBridge(peer, up)
+                TlsSplitRelay.startBridge(peer, up, mode)
             } finally {
                 runCatching { srv.close() }
             }
@@ -206,17 +303,20 @@ class TlsSplitSocket(private val bufferSize: Int = 256 * 1024) : Socket() {
     }
 }
 
-class TlsSplitSocketFactory(private val bufferSize: Int = 256 * 1024) : SocketFactory() {
-    override fun createSocket(): Socket = TlsSplitSocket(bufferSize)
+class TlsSplitSocketFactory(
+    private val mode: TlsSplitMode = TlsSplitMode.SNI,
+    private val bufferSize: Int = 256 * 1024
+) : SocketFactory() {
+    override fun createSocket(): Socket = TlsSplitSocket(mode, bufferSize)
 
     override fun createSocket(host: String, port: Int): Socket =
-        TlsSplitSocket(bufferSize).apply { connect(InetSocketAddress(host, port), 10_000) }
+        TlsSplitSocket(mode, bufferSize).apply { connect(InetSocketAddress(host, port), 10_000) }
 
     override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
         createSocket(host, port)
 
     override fun createSocket(host: InetAddress, port: Int): Socket =
-        TlsSplitSocket(bufferSize).apply { connect(InetSocketAddress(host, port), 10_000) }
+        TlsSplitSocket(mode, bufferSize).apply { connect(InetSocketAddress(host, port), 10_000) }
 
     override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
         createSocket(address, port)

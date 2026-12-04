@@ -210,6 +210,7 @@ fun AboutScreen(
                         poolSize = settings.poolSize,
                         cfEnabled = settings.cfproxyEnabled,
                         h2Enabled = settings.cfH2MediaEnabled,
+                        tlsSplitMode = settings.tlsSplitMode,
                         logs = ProxyLogger.logs.value
                     )
                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -413,6 +414,7 @@ private fun buildDiagnosticReport(
     poolSize: Int,
     cfEnabled: Boolean,
     h2Enabled: Boolean,
+    tlsSplitMode: String,
     logs: List<LogEntry>
 ): String {
     val recentErrors = logs.asReversed().filter { it.priority >= 5 }.take(12)
@@ -427,7 +429,7 @@ private fun buildDiagnosticReport(
     return buildString {
         appendLine("TG WS Proxy v${BuildConfig.VERSION_NAME} (Core v${ProxyConstants.CORE_UPSTREAM_VERSION}) by requiemsystems")
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
-        appendLine("Config: port=$port pool=$poolSize cf=$cfEnabled h2=$h2Enabled")
+        appendLine("Config: port=$port pool=$poolSize cf=$cfEnabled h2=$h2Enabled tlsSplit=$tlsSplitMode")
         appendLine("Recent warnings/errors:")
         append(errText)
     }

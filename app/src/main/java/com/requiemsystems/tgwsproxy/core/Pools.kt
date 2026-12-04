@@ -28,10 +28,10 @@ class WsPool(
     private val stats: ProxyStats
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 120_000L
+        private const val WS_POOL_MAX_AGE_MS = 45_000L
         private const val WS_POOL_CHECK_INTERVAL_MS = 5_000L
         private const val REFILL_BACKOFF_INITIAL_MS = 1_000L
-        private const val REFILL_BACKOFF_MAX_MS = 3_600_000L
+        private const val REFILL_BACKOFF_MAX_MS = 45_000L
     }
 
     data class Key(val dc: Int, val isMedia: Boolean, val isTestDc: Boolean) {
@@ -111,6 +111,26 @@ class WsPool(
 
     suspend fun resetAndWarmup() {
         close()
+        if (scope.isActive) {
+            warmup()
+        }
+    }
+
+    /**
+     * Discards potentially NAT-dropped idle sockets and clears stale Doze backoffs on wakeup,
+     * then immediately starts fresh background refills.
+     */
+    suspend fun flushIdleOnWakeup() {
+        val stale = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            for (bucket in idle.values) {
+                for (e in bucket) stale.add(e.ws)
+                bucket.clear()
+            }
+            refillFailures.clear()
+            refillAfterMs.clear()
+        }
+        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
         if (scope.isActive) {
             warmup()
         }
@@ -327,12 +347,12 @@ class CfWorkerPool(
     private val stats: ProxyStats
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 100_000L
+        private const val WS_POOL_MAX_AGE_MS = 45_000L
         private const val WS_POOL_CHECK_INTERVAL_MS = 5_000L
         private const val PER_DC_LIMIT = 1
         private const val REFILL_BACKOFF_INITIAL_MS = 1_000L
-        private const val REFILL_BACKOFF_MAX_MS = 3_600_000L
-        private const val FAILURE_COOLDOWN_MS = 60_000L
+        private const val REFILL_BACKOFF_MAX_MS = 45_000L
+        private const val FAILURE_COOLDOWN_MS = 45_000L
     }
 
     private data class Entry(val ws: RawWebSocket, val createdMs: Long, val workerDomain: String)
@@ -475,6 +495,26 @@ class CfWorkerPool(
 
     suspend fun resetAndWarmup() {
         close()
+        if (scope.isActive) {
+            warmup()
+        }
+    }
+
+    /**
+     * Discards potentially NAT-dropped idle sockets and clears stale Doze backoffs on wakeup,
+     * then immediately starts fresh background refills.
+     */
+    suspend fun flushIdleOnWakeup() {
+        val stale = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            for (bucket in idle.values) {
+                for (e in bucket) stale.add(e.ws)
+                bucket.clear()
+            }
+            refillFailures.clear()
+            refillAfterMs.clear()
+        }
+        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
         if (scope.isActive) {
             warmup()
         }
@@ -644,13 +684,16 @@ class CfWsPool(
     private val scope: CoroutineScope,
     private val config: ProxyConfig,
     private val balancer: CfBalancer,
-    private val stats: ProxyStats
+    private val stats: ProxyStats,
+    private val tlsSplitProvider: () -> TlsSplitMode = {
+        if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
+    }
 ) {
     companion object {
-        private const val CF_WS_POOL_MAX_AGE_MS = 75_000L
+        private const val CF_WS_POOL_MAX_AGE_MS = 40_000L
         private const val CF_WS_PER_DC_TARGET = 2
         private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
-        private const val REFILL_BACKOFF_MAX_MS = 120_000L
+        private const val REFILL_BACKOFF_MAX_MS = 45_000L
     }
 
     private data class Entry(val ws: RawWebSocket, val domain: String, val createdMs: Long)
@@ -698,6 +741,19 @@ class CfWsPool(
 
     suspend fun reset() {
         close()
+    }
+
+    suspend fun flushIdleOnWakeup() {
+        val stale = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            for (b in idle.values) {
+                for (e in b) stale.add(e.ws)
+                b.clear()
+            }
+            refillFailures.clear()
+            refillAfterMs.clear()
+        }
+        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
     }
 
     suspend fun close() {
@@ -754,7 +810,7 @@ class CfWsPool(
                             path = ProxyConstants.WS_PATH,
                             timeoutMs = 6_000L,
                             bufferSize = config.bufferSize,
-                            splitClientHello = config.cfTlsSplit
+                            tlsSplitMode = tlsSplitProvider()
                         )
                     }
                 }.awaitAll().filterNotNull()

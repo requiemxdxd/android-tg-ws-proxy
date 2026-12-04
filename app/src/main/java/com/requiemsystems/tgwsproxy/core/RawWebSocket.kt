@@ -53,8 +53,26 @@ class RawWebSocket private constructor(
     private val writeMutex = Mutex()
     private val fragBuffer = ByteArrayOutputStream()
 
+    @Volatile
+    var lastRecvMonoMs: Long = System.nanoTime() / 1_000_000L
+        private set
+
     val isClosed: Boolean
         get() = closed.get() || socket.isClosed || !socket.isConnected || socket.isInputShutdown || socket.isOutputShutdown
+
+    suspend fun sendPing() = withContext(Dispatchers.IO) {
+        if (closed.get()) throw IOException("WebSocket closed")
+        val frame = buildFrame(OP_PING, byteArrayOf(0x54, 0x47), mask = true)
+        writeMutex.withLock {
+            try {
+                output.write(frame)
+                output.flush()
+            } catch (e: IOException) {
+                closed.set(true)
+                throw e
+            }
+        }
+    }
 
     suspend fun sendInit(data: ByteArray) {
         try {
@@ -110,6 +128,7 @@ class RawWebSocket private constructor(
                 closed.set(true)
                 throw e
             }
+            lastRecvMonoMs = System.nanoTime() / 1_000_000L
 
             when (frame.opcode) {
                 OP_CLOSE -> {
@@ -211,7 +230,7 @@ class RawWebSocket private constructor(
             path: String = ProxyConstants.WS_PATH,
             sni: String? = null,
             secure: Boolean = true,
-            splitClientHello: Boolean = false,
+            tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF,
             bufferSize: Int = 256 * 1024
         ): RawWebSocket = withContext(Dispatchers.IO) {
             val effectiveSni = sni ?: domain
@@ -223,8 +242,8 @@ class RawWebSocket private constructor(
             var activeSocket: Socket? = null
             try {
                 val resolvedIp = DnsResolver.resolvePreferIpv4(host)
-                val raw: Socket = if (secure && splitClientHello) {
-                    TlsSplitSocket(bufferSize)
+                val raw: Socket = if (secure && tlsSplitMode.isSplitting) {
+                    TlsSplitSocket(mode = tlsSplitMode, bufferSize = bufferSize)
                 } else {
                     Socket()
                 }

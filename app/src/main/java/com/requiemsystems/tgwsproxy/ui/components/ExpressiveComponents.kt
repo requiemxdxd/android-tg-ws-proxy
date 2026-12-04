@@ -265,7 +265,8 @@ fun <T> ExpressiveSegmentedRow(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
-    height: Dp = 44.dp
+    height: Dp = 44.dp,
+    enabled: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
     Surface(
@@ -273,7 +274,7 @@ fun <T> ExpressiveSegmentedRow(
             .fillMaxWidth()
             .height(height),
         shape = ControlOuterShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (enabled) 1f else 0.5f),
         border = BorderStroke(1.dp, hairlineColor())
     ) {
         Row(
@@ -286,7 +287,7 @@ fun <T> ExpressiveSegmentedRow(
                 val isSelected = value == selected
                 val bg by animateColorAsState(
                     targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.primaryContainer
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (enabled) 1f else 0.45f)
                     } else {
                         Color.Transparent
                     },
@@ -295,9 +296,9 @@ fun <T> ExpressiveSegmentedRow(
                 )
                 val fg by animateColorAsState(
                     targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
+                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = if (enabled) 1f else 0.45f)
                     } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.45f)
                     },
                     animationSpec = tween(180, easing = ExpressiveEase),
                     label = "seg_fg"
@@ -310,12 +311,12 @@ fun <T> ExpressiveSegmentedRow(
                     color = bg,
                     contentColor = fg,
                     border = if (isSelected) {
-                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 0.25f else 0.12f))
                     } else {
                         null
                     },
                     onClick = {
-                        if (!isSelected) {
+                        if (enabled && !isSelected) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelect(value)
                         }

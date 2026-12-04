@@ -23,6 +23,7 @@
     <string name="telemetry_speed">Скорость</string>
     <string name="telemetry_sessions">Сессии</string>
     <string name="telemetry_routes">Активные маршруты</string>
+    <string name="telemetry_auto_tuned">Авто: %1$s</string>
     <string name="telemetry_no_routes">Ожидание трафика Telegram</string>
     <string name="pool_short">Пул %1$d</string>
     <string name="direct_mode">Прямой</string>
@@ -73,10 +74,12 @@
     <string name="cf_h2_media_subtitle">Мультиплексирование фото и видео по /api с поллингом ACK</string>
     <string name="disable_secure_title">Только порт 80 HTTP (--no-secure)</string>
     <string name="disable_secure_subtitle">Авто-переключение 443 / 80 при таймауте уже встроено</string>
-    <string name="cf_tls_split_title">TLS ClientHello Split (обход SNI)</string>
-    <string name="cf_tls_split_subtitle">Экспериментально: делит первый TLS-пакет к Cloudflare с TCP_NODELAY для обхода простых SNI-фильтров</string>
+    <string name="cf_tls_split_title">TLS ClientHello Split (обход DPI)</string>
+    <string name="cf_tls_split_subtitle">В режиме «Авто» прокси сам замеряет скорость в фоне и выбирает чистый TLS или лучший метод нарезки (Rec / SNI / 2B)</string>
+    <string name="tls_split_auto">Авто</string>
+    <string name="tls_split_off">Выкл</string>
     <string name="route_hint_title">Маршруты не отвечают</string>
-    <string name="route_hint_desc">Запустите проверку маршрутов или попробуйте включить TLS ClientHello Split / порт 80 в настройках</string>
+    <string name="route_hint_desc">Автоподбор ищет рабочий маршрут. Запустите диагностику или выберите порт 80 / ручной режим TLS Split в настройках</string>
     <string name="custom_cf_domain_title">Свои домены Cloudflare</string>
     <string name="custom_cf_domain_hint">Через пробел или запятую</string>
     <string name="cf_worker_domains_label">Домены CF Worker (опционально)</string>

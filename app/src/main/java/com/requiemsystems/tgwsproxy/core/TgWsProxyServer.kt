@@ -28,6 +28,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -38,9 +40,17 @@ class TgWsProxyServer(val config: ProxyConfig) {
         private const val LISTENER_RESTART_DELAY_MS = 1_000L
         private const val BAD_HANDSHAKE_DRAIN_TIMEOUT_MS = 10_000L
         private const val BAD_HANDSHAKE_DRAIN_LIMIT = 64 * 1024
-        private const val TCP_BACKOFF_INITIAL_MS = 30_000L
-        private const val TCP_BACKOFF_MAX_MS = 3_600_000L
-        private const val HAPPY_EYEBALLS_DELAY_MS = 1_800L
+        private const val TCP_BACKOFF_INITIAL_MS = 15_000L
+        private const val TCP_BACKOFF_MAX_MS = 60_000L
+        private const val HAPPY_EYEBALLS_DELAY_MS = 1_500L
+
+        // HealthMonitor & Anti-Freeze Watchdog thresholds
+        private const val IDLE_WAKEUP_THRESHOLD_MS = 25_000L
+        private const val WS_FIRST_REPLY_TIMEOUT_MS = 5_500L
+        private const val WS_POST_IDLE_GAP_MS = 20_000L
+        private const val WS_POST_IDLE_REPLY_TIMEOUT_MS = 4_500L
+        private const val WS_PING_IDLE_MS = 25_000L
+        private const val WS_PONG_TIMEOUT_MS = 6_000L
     }
 
     private sealed interface FallbackWinner {
@@ -57,6 +67,13 @@ class TgWsProxyServer(val config: ProxyConfig) {
     private var cfWorkerPool: CfWorkerPool? = null
     private var cfWsPool: CfWsPool? = null
     private var cfH2Pool: CfH2Pool? = null
+    private var autoTuner: RouteAutoTuner? = null
+
+    @Volatile
+    private var appliedSplitMode: TlsSplitMode =
+        if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
+
+    private val lastActivityMonoMs = AtomicLong(0L)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -75,6 +92,57 @@ class TgWsProxyServer(val config: ProxyConfig) {
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
+    fun currentAutoTuneSummary(): String? = autoTuner?.summary
+
+    private fun currentEffectiveTlsSplit(): TlsSplitMode {
+        return if (config.tlsSplitMode == TlsSplitMode.AUTO) {
+            autoTuner?.activeTlsSplitMode ?: TlsSplitMode.OFF
+        } else {
+            config.tlsSplitMode
+        }
+    }
+
+    /**
+     * HealthMonitor: if the phone/app was idle for >= 25s (backgrounded in another app or Doze),
+     * mobile NAT may have silently dropped idle TCP/WS sockets. Immediately discard stale idle pool
+     * entries & clear Doze backoffs before serving the waking Telegram connection, and kick off
+     * a background express route benchmark.
+     */
+    private suspend fun maybeHandleIdleWakeup(reason: String = "wakeup") {
+        if (stopping) return
+        val now = monoMs()
+        val prev = lastActivityMonoMs.get()
+        if (prev == 0L) {
+            lastActivityMonoMs.compareAndSet(0L, now)
+            return
+        }
+        if ((now - prev) < IDLE_WAKEUP_THRESHOLD_MS) {
+            lastActivityMonoMs.set(now)
+            return
+        }
+        if (!lastActivityMonoMs.compareAndSet(prev, now)) {
+            return
+        }
+        val idleSec = (now - prev) / 1000L
+        ProxyLogger.info(
+            "Пробуждение после ${idleSec}с простоя: сброс устаревших сокетов и проверка маршрутов",
+            essential = true
+        )
+        onIdleWakeup(reason)
+    }
+
+    private suspend fun onIdleWakeup(reason: String) {
+        if (stopping) return
+        tcpFailures.clear()
+        tcpRetryAfterMs.clear()
+        CfWebSocket.clearTemporaryCooldowns()
+        cfH2Pool?.evictIdleAndClearCooldowns()
+        cfWsPool?.flushIdleOnWakeup()
+        wsPool?.flushIdleOnWakeup()
+        cfWorkerPool?.flushIdleOnWakeup()
+        autoTuner?.scheduleProbe(reason, force = false)
+    }
+
     suspend fun start() = withContext(Dispatchers.IO) {
         ProxyLogger.verbose.set(config.verbose)
         stats.reset()
@@ -82,6 +150,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
         tcpRetryAfterMs.clear()
         tcpConnecting.clear()
         CfWebSocket.resetTimeouts()
+        lastActivityMonoMs.set(monoMs())
+        appliedSplitMode = if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
 
         val secretBytes = hexToBytes(config.secret)
 
@@ -101,14 +171,39 @@ class TgWsProxyServer(val config: ProxyConfig) {
 
         val wp = WsPool(scope, config, stats)
         val cwp = CfWorkerPool(scope, config, stats)
-        val cwsp = if (config.fallbackCfProxy) CfWsPool(scope, config, balancer, stats) else null
-        val h2p = if (config.h2Enabled) CfH2Pool(balancer, stats, tlsSplit = config.cfTlsSplit) else null
+        val cwsp = if (config.fallbackCfProxy) {
+            CfWsPool(scope, config, balancer, stats, tlsSplitProvider = { currentEffectiveTlsSplit() })
+        } else {
+            null
+        }
+        val h2p = if (config.h2Enabled) {
+            CfH2Pool(balancer, stats, initialTlsSplitMode = appliedSplitMode)
+        } else {
+            null
+        }
+        val tuner = RouteAutoTuner(
+            scope = scope,
+            config = config,
+            balancer = balancer,
+            onTlsSplitResolved = { newMode ->
+                if (newMode != appliedSplitMode) {
+                    appliedSplitMode = newMode
+                    h2p?.updateTlsSplitMode(newMode)
+                    scope.launch { cwsp?.flushIdleOnWakeup() }
+                }
+            },
+            onCfPreferred = {
+                cwsp?.warmDc(2)
+            }
+        )
         wsPool = wp
         cfWorkerPool = cwp
         cfWsPool = cwsp
         cfH2Pool = h2p
+        autoTuner = tuner
 
         domainManager.start(scope, config.cfProxyUserDomains)
+        tuner.scheduleProbe("start", force = true)
 
         ProxyLogger.info(
             "TG WS Proxy v${ProxyConstants.CORE_UPSTREAM_VERSION} запущен на ${config.host}:${config.port}",
@@ -126,7 +221,11 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 "auto (${ProxyConstants.CFPROXY_DEFAULT_DOMAINS.size} domains)"
             }
             val h2Desc = if (h2p != null) " + H2 media" else ""
-            val splitDesc = if (config.cfTlsSplit) " + TLS Split" else ""
+            val splitDesc = when {
+                config.tlsSplitMode == TlsSplitMode.AUTO -> " + Автоподбор"
+                config.tlsSplitMode.isSplitting -> " + TLS Split (${config.tlsSplitMode.shortLabel})"
+                else -> ""
+            }
             ProxyLogger.info("Cloudflare fallback включён: $cfDesc$h2Desc$splitDesc", routeBadge = "CF WS", essential = true)
         }
         if (config.cfProxyWorkerDomains.isNotEmpty()) {
@@ -164,6 +263,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
      */
     suspend fun onNetworkChanged() {
         if (stopping) return
+        lastActivityMonoMs.set(monoMs())
         ProxyLogger.info("Смена сети: сброс пулов и кулдаунов маршрутов...", essential = true)
         DnsResolver.clearCache()
         CfWebSocket.resetTimeouts()
@@ -173,6 +273,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
         cfWsPool?.reset()
         wsPool?.resetAndWarmup()
         cfWorkerPool?.resetAndWarmup()
+        autoTuner?.scheduleProbe("network", force = true)
     }
 
     suspend fun stop() = withContext(Dispatchers.IO) {
@@ -183,6 +284,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
         runCatching { serverSocket?.close() }
         serverSocket = null
 
+        autoTuner?.reset()
+        autoTuner = null
         domainManager.stop()
         statsJob?.cancel()
         acceptJob?.cancelAndJoin()
@@ -334,6 +437,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
         RawWebSocket.configureSocket(socket, config.bufferSize, soTimeoutMs = 0)
 
         try {
+            maybeHandleIdleWakeup("wakeup")
+
             val initPair = try {
                 readClientInit(socket, secretBytes, initialLabel)
             } catch (_: EOFException) {
@@ -397,6 +502,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 if (!ok) {
                     stats.routeFailures.incrementAndGet()
                     ProxyLogger.warn("[$label] DC$dc$mediaTag: все маршруты недоступны", dcBadge = dcBadge)
+                    autoTuner?.scheduleProbe("failure")
                 }
                 return
             }
@@ -412,6 +518,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 ws = ws,
                 label = label,
                 ctx = ctx,
+                dc = dc,
                 dcBadge = dcBadge,
                 routeBadge = "WS Pool",
                 splitter = splitter
@@ -543,7 +650,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 path = ProxyConstants.WS_PATH,
                 timeoutMs = 8_000L,
                 bufferSize = config.bufferSize,
-                splitClientHello = config.cfTlsSplit
+                tlsSplitMode = currentEffectiveTlsSplit()
             )
             if (res == null) {
                 cfFailedEarly.complete(Unit)
@@ -625,13 +732,19 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 ws = ws,
                 label = label,
                 ctx = ctx,
+                dc = dc,
                 dcBadge = dcBadge,
                 routeBadge = "CF WS",
-                splitter = splitter
+                splitter = splitter,
+                cfDomain = chosenDomain
             )
             true
         } catch (e: Exception) {
             runCatching { ws.close() }
+            if (chosenDomain.isNotEmpty()) {
+                balancer.demoteDomain(dc, chosenDomain)
+            }
+            autoTuner?.scheduleProbe("cf-init-err")
             ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
             false
         }
@@ -749,6 +862,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 ws = ws,
                 label = label,
                 ctx = ctx,
+                dc = dc,
                 dcBadge = dcBadge,
                 routeBadge = "Worker",
                 splitter = null
@@ -784,7 +898,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 path = ProxyConstants.WS_PATH,
                 timeoutMs = 10_000L,
                 bufferSize = config.bufferSize,
-                splitClientHello = config.cfTlsSplit
+                tlsSplitMode = currentEffectiveTlsSplit()
             )
         } ?: return false
 
@@ -809,13 +923,19 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 ws = ws,
                 label = label,
                 ctx = ctx,
+                dc = dc,
                 dcBadge = dcBadge,
                 routeBadge = "CF WS",
-                splitter = splitter
+                splitter = splitter,
+                cfDomain = chosenDomain
             )
             true
         } catch (e: Exception) {
             runCatching { ws.close() }
+            if (chosenDomain.isNotEmpty()) {
+                balancer.demoteDomain(dc, chosenDomain)
+            }
+            autoTuner?.scheduleProbe("cf-init-err")
             ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
             false
         }
@@ -884,16 +1004,21 @@ class TgWsProxyServer(val config: ProxyConfig) {
         ws: RawWebSocket,
         label: String,
         ctx: CryptoCtx,
+        dc: Int,
         dcBadge: String,
         routeBadge: String,
-        splitter: MsgSplitter?
+        splitter: MsgSplitter?,
+        cfDomain: String? = null
     ) = coroutineScope {
         var upBytes = 0L
         var downBytes = 0L
-        var upPackets = 0L
-        var downPackets = 0L
+        val upPackets = AtomicLong(0L)
+        val downPackets = AtomicLong(0L)
+        val firstUpAtMs = AtomicLong(0L)
+        val lastUpAtMs = AtomicLong(0L)
+        val lastPingSentAtMs = AtomicLong(0L)
         val startedMs = monoMs()
-        var closeReason = "normal"
+        val closeReason = AtomicReference("normal")
 
         val sendQueue = Channel<List<ByteArray>>(capacity = 16)
 
@@ -911,9 +1036,26 @@ class TgWsProxyServer(val config: ProxyConfig) {
                         }
                         break
                     }
+                    val now = monoMs()
+                    lastActivityMonoMs.set(now)
+                    firstUpAtMs.compareAndSet(0L, now)
+                    lastUpAtMs.set(now)
                     stats.bytesUp.addAndGet(n.toLong())
                     upBytes += n
-                    upPackets++
+                    upPackets.incrementAndGet()
+
+                    // If this existing WS session was idle for >= 20s and Telegram just woke up
+                    // to send data, immediately fire a lightweight WS PING probe so dead NAT
+                    // sockets get detected within seconds instead of hanging for 10-30s.
+                    val idleSinceRecv = now - ws.lastRecvMonoMs
+                    if (idleSinceRecv >= WS_POST_IDLE_GAP_MS &&
+                        (now - lastPingSentAtMs.get()) >= WS_PONG_TIMEOUT_MS
+                    ) {
+                        lastPingSentAtMs.set(now)
+                        launch(Dispatchers.IO) {
+                            runCatching { ws.sendPing() }
+                        }
+                    }
 
                     val plain = ctx.cltDec.update(buf, 0, n)
                     val reencrypted = ctx.tgEnc.update(plain)
@@ -927,7 +1069,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                closeReason = "client: ${e.javaClass.simpleName}"
+                closeReason.compareAndSet("normal", "client: ${e.javaClass.simpleName}")
             } finally {
                 sendQueue.close()
             }
@@ -944,7 +1086,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                closeReason = "upstream-write: ${e.javaClass.simpleName}"
+                closeReason.compareAndSet("normal", "upstream-write: ${e.javaClass.simpleName}")
             }
         }
 
@@ -953,13 +1095,14 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 while (isActive) {
                     val data = ws.recv()
                     if (data == null) {
-                        if (closeReason == "normal") closeReason = "upstream: ws_close"
+                        closeReason.compareAndSet("normal", "upstream: ws_close")
                         break
                     }
+                    lastActivityMonoMs.set(monoMs())
                     val n = data.size
                     stats.bytesDown.addAndGet(n.toLong())
                     downBytes += n
-                    downPackets++
+                    downPackets.incrementAndGet()
 
                     val plain = ctx.tgDec.update(data)
                     val reencrypted = ctx.cltEnc.update(plain)
@@ -967,7 +1110,86 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                closeReason = "upstream: ${e.javaClass.simpleName}"
+                closeReason.compareAndSet("normal", "upstream: ${e.javaClass.simpleName}")
+            }
+        }
+
+        // Anti-freeze session watchdog:
+        // 1) First-reply guard (5.5s): kills silently blackholed upstream routes immediately.
+        // 2) Post-idle wakeup guard (4.5s): kills NAT-dropped sockets as soon as Telegram sends data.
+        // 3) Periodic WS OP_PING keepalive (25s idle / 6s pong timeout): keeps NAT warm & evicts zombies.
+        val watchdogJob = launch(Dispatchers.IO) {
+            var pingInFlightSinceMs = 0L
+            var recvSnapshotBeforePing = 0L
+            while (isActive && !ws.isClosed) {
+                delay(1_000L)
+                val now = monoMs()
+                val recvAt = ws.lastRecvMonoMs
+                val upPkts = upPackets.get()
+                val downPkts = downPackets.get()
+                val firstUp = firstUpAtMs.get()
+                val lastUp = lastUpAtMs.get()
+
+                // 1) First-reply zombie check
+                if (upPkts > 0L && downPkts == 0L && firstUp > 0L &&
+                    (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS
+                ) {
+                    closeReason.set("zombie-no-reply")
+                    ProxyLogger.warn(
+                        "[$label] $dcBadge нет ответа от сервера (${WS_FIRST_REPLY_TIMEOUT_MS / 1000}с) — мгновенный сброс",
+                        dcBadge = dcBadge,
+                        routeBadge = routeBadge
+                    )
+                    if (routeBadge == "CF WS" && !cfDomain.isNullOrEmpty()) {
+                        balancer.demoteDomain(dc, cfDomain)
+                    }
+                    ws.closeNow()
+                    scope.launch { onIdleWakeup("stall") }
+                    break
+                }
+
+                // 2) Post-idle wakeup zombie check (Telegram sent packet on an idle socket, no response)
+                if (lastUp > recvAt &&
+                    (lastUp - recvAt) >= WS_POST_IDLE_GAP_MS &&
+                    (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
+                ) {
+                    closeReason.set("zombie-stale-wakeup")
+                    ProxyLogger.warn(
+                        "[$label] $dcBadge зависший сокет после простоя — разморозка и переподключение",
+                        dcBadge = dcBadge,
+                        routeBadge = routeBadge
+                    )
+                    ws.closeNow()
+                    scope.launch { onIdleWakeup("stale-wakeup") }
+                    break
+                }
+
+                // 3) Periodic RFC 6455 Ping/Pong keepalive
+                if (pingInFlightSinceMs > 0L) {
+                    if (recvAt > recvSnapshotBeforePing) {
+                        pingInFlightSinceMs = 0L
+                    } else if ((now - pingInFlightSinceMs) >= WS_PONG_TIMEOUT_MS) {
+                        closeReason.set("ping-timeout")
+                        ProxyLogger.debug(
+                            "[$label] $dcBadge WS ping timeout — закрытие мёртвого сокета",
+                            dcBadge = dcBadge,
+                            routeBadge = routeBadge
+                        )
+                        ws.closeNow()
+                        break
+                    }
+                } else if ((now - recvAt) >= WS_PING_IDLE_MS) {
+                    recvSnapshotBeforePing = recvAt
+                    pingInFlightSinceMs = now
+                    lastPingSentAtMs.set(now)
+                    try {
+                        ws.sendPing()
+                    } catch (_: Exception) {
+                        closeReason.set("ping-write-err")
+                        ws.closeNow()
+                        break
+                    }
+                }
             }
         }
 
@@ -977,15 +1199,16 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 downJob.onJoin {}
             }
         } finally {
+            watchdogJob.cancel()
             sendQueue.close()
             upReadJob.cancel()
             upWriteJob.cancel()
             downJob.cancel()
             val elapsedSec = (monoMs() - startedMs) / 1000.0
             ProxyLogger.debug(
-                "[$label] $dcBadge WS session closed ($closeReason): " +
-                    "^${ProxyConstants.humanBytes(upBytes)} ($upPackets pkts) " +
-                    "v${ProxyConstants.humanBytes(downBytes)} ($downPackets pkts) in ${"%.1f".format(elapsedSec)}s",
+                "[$label] $dcBadge WS session closed (${closeReason.get()}): " +
+                    "^${ProxyConstants.humanBytes(upBytes)} (${upPackets.get()} pkts) " +
+                    "v${ProxyConstants.humanBytes(downBytes)} (${downPackets.get()} pkts) in ${"%.1f".format(elapsedSec)}s",
                 dcBadge = dcBadge,
                 routeBadge = routeBadge
             )
@@ -1001,6 +1224,10 @@ class TgWsProxyServer(val config: ProxyConfig) {
     ) = coroutineScope {
         val remoteIn = BufferedInputStream(remoteSocket.getInputStream(), 65536)
         val remoteOut = remoteSocket.getOutputStream()
+        val firstUpAtMs = AtomicLong(0L)
+        val lastUpAtMs = AtomicLong(0L)
+        val lastDownAtMs = AtomicLong(monoMs())
+        val downBytes = AtomicLong(0L)
 
         val upJob = launch(Dispatchers.IO) {
             val buf = ByteArray(65536)
@@ -1008,6 +1235,10 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 while (isActive) {
                     val n = clientStream.read(buf)
                     if (n <= 0) break
+                    val now = monoMs()
+                    lastActivityMonoMs.set(now)
+                    firstUpAtMs.compareAndSet(0L, now)
+                    lastUpAtMs.set(now)
                     stats.bytesUp.addAndGet(n.toLong())
                     val plain = ctx.cltDec.update(buf, 0, n)
                     val enc = ctx.tgEnc.update(plain)
@@ -1024,6 +1255,10 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 while (isActive) {
                     val n = remoteIn.read(buf)
                     if (n <= 0) break
+                    val now = monoMs()
+                    lastActivityMonoMs.set(now)
+                    lastDownAtMs.set(now)
+                    downBytes.addAndGet(n.toLong())
                     stats.bytesDown.addAndGet(n.toLong())
                     val plain = ctx.tgDec.update(buf, 0, n)
                     val enc = ctx.cltEnc.update(plain)
@@ -1033,12 +1268,35 @@ class TgWsProxyServer(val config: ProxyConfig) {
             }
         }
 
+        val watchdogJob = launch(Dispatchers.IO) {
+            while (isActive && !remoteSocket.isClosed) {
+                delay(1_000L)
+                val now = monoMs()
+                val firstUp = firstUpAtMs.get()
+                val lastUp = lastUpAtMs.get()
+                val lastDown = lastDownAtMs.get()
+                if (firstUp > 0L && downBytes.get() == 0L && (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS) {
+                    runCatching { remoteSocket.close() }
+                    break
+                }
+                if (lastUp > lastDown &&
+                    (lastUp - lastDown) >= WS_POST_IDLE_GAP_MS &&
+                    (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
+                ) {
+                    runCatching { remoteSocket.close() }
+                    scope.launch { onIdleWakeup("tcp-stale-wakeup") }
+                    break
+                }
+            }
+        }
+
         try {
             select<Unit> {
                 upJob.onJoin {}
                 downJob.onJoin {}
             }
         } finally {
+            watchdogJob.cancel()
             upJob.cancel()
             downJob.cancel()
             runCatching { remoteSocket.close() }

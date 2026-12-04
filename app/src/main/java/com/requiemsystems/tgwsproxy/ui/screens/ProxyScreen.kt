@@ -80,6 +80,7 @@ import com.requiemsystems.tgwsproxy.SettingsStore
 import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.RouteDiagnostics
 import com.requiemsystems.tgwsproxy.core.RouteProbeResult
+import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveEase
 import com.requiemsystems.tgwsproxy.ui.components.ExpressivePowerTile
@@ -168,11 +169,13 @@ fun ProxyScreen(
         else -> stringResource(R.string.status_disconnected)
     }
 
+    val resolvedSplitMode = remember(settings.tlsSplitMode) { TlsSplitMode.fromPref(settings.tlsSplitMode) }
+
     val runDiagnostics: () -> Unit = remember(
         settings.customCfDomainEnabled,
         settings.customCfDomain,
         settings.disableSecure,
-        settings.cfTlsSplit
+        resolvedSplitMode
     ) {
         {
             showDiagnosticsSheet = true
@@ -188,7 +191,7 @@ fun ProxyScreen(
                     probeResults = RouteDiagnostics.runAll(
                         customCfDomains = customList,
                         disableSecure = settings.disableSecure,
-                        cfTlsSplit = settings.cfTlsSplit
+                        tlsSplitMode = resolvedSplitMode
                     )
                     isProbing = false
                 }
@@ -198,8 +201,7 @@ fun ProxyScreen(
 
     val modeTag = when {
         settings.cfproxyEnabled && settings.disableSecure -> "CF 80"
-        settings.cfproxyEnabled && settings.cfTlsSplit && settings.cfH2MediaEnabled -> "CF H2·Split"
-        settings.cfproxyEnabled && settings.cfTlsSplit -> "CF·Split"
+        settings.cfproxyEnabled && resolvedSplitMode.isSplitting -> "CF·${resolvedSplitMode.shortLabel}"
         settings.cfproxyEnabled && settings.cfH2MediaEnabled -> "CF + H2"
         settings.cfproxyEnabled -> "CF WS"
         else -> stringResource(R.string.direct_mode)
@@ -568,11 +570,24 @@ private fun LiveTelemetryCard(
         HorizontalDivider(color = cs.primary.copy(alpha = 0.14f))
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = stringResource(R.string.telemetry_routes),
-                style = MaterialTheme.typography.labelMedium,
-                color = cs.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.telemetry_routes),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onSurfaceVariant
+                )
+                val tuneSummary = metrics.autoTuneSummary
+                if (isRunning && !tuneSummary.isNullOrBlank()) {
+                    MonoTag(
+                        text = stringResource(R.string.telemetry_auto_tuned, tuneSummary),
+                        accented = true
+                    )
+                }
+            }
             if (metrics.activeRoutes.isEmpty()) {
                 Text(
                     text = stringResource(R.string.telemetry_no_routes),

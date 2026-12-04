@@ -18,7 +18,11 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class CfBalancer {
     private var domains: List<String> = emptyList()
+    private var rankedOrder: List<String> = emptyList()
     private val dcToDomain = HashMap<Int, String>()
+
+    @Synchronized
+    fun allDomains(): List<String> = domains.toList()
 
     @Synchronized
     fun updateDomainsList(domainsList: List<String>) {
@@ -27,9 +31,42 @@ class CfBalancer {
             return
         }
         domains = domainsList.toList()
+        rankedOrder = emptyList()
         dcToDomain.clear()
         for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
             dcToDomain[dcId] = domains.random()
+        }
+    }
+
+    /**
+     * Applies fastest-first RTT ordering discovered by [RouteAutoTuner] so all DCs prefer
+     * the lowest-latency Cloudflare domain immediately, keeping remaining domains as ordered backups.
+     */
+    @Synchronized
+    fun applyRankedDomains(fastestFirst: List<String>) {
+        val valid = fastestFirst.filter { it in domains }.distinct()
+        if (valid.isEmpty()) return
+        val rest = domains.filter { it !in valid }
+        rankedOrder = valid + rest
+        val best = valid.first()
+        for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
+            dcToDomain[dcId] = best
+        }
+    }
+
+    /**
+     * Demotes a stalling/failing domain so the next connection switches to the next fastest candidate.
+     */
+    @Synchronized
+    fun demoteDomain(dcId: Int, badDomain: String) {
+        if (domains.size <= 1) return
+        val currentOrder = if (rankedOrder.isNotEmpty()) rankedOrder else domains
+        val next = currentOrder.firstOrNull { it != badDomain } ?: return
+        if (dcToDomain[dcId] == badDomain) {
+            dcToDomain[dcId] = next
+        }
+        if (rankedOrder.isNotEmpty() && badDomain in rankedOrder) {
+            rankedOrder = rankedOrder.filter { it != badDomain } + badDomain
         }
     }
 
@@ -44,12 +81,12 @@ class CfBalancer {
     fun getDomainsForDc(dcId: Int): List<String> {
         if (domains.isEmpty()) return emptyList()
         val current = dcToDomain[dcId]
-        val shuffled = domains.shuffled()
+        val ordered = if (rankedOrder.isNotEmpty()) rankedOrder else domains.shuffled()
         val result = ArrayList<String>(domains.size)
         if (current != null && current in domains) {
             result.add(current)
         }
-        for (d in shuffled) {
+        for (d in ordered) {
             if (d != current) {
                 result.add(d)
             }
@@ -186,7 +223,27 @@ object CfWebSocket {
 
     fun cfPrefersTls(): Boolean = tlsSuccessCount.get() >= noTlsSuccessCount.get()
 
+    fun preferPort80Now() {
+        val currentTls = tlsSuccessCount.get()
+        noTlsSuccessCount.set(currentTls + 2)
+    }
+
+    fun preferTlsNow() {
+        val currentNoTls = noTlsSuccessCount.get()
+        tlsSuccessCount.set(currentNoTls + 2)
+    }
+
     fun isCfInGlobalCooldown(): Boolean = nowMonotonicMs() < cfGlobalCooldownUntilMs
+
+    fun activateGlobalCooldown(durationMs: Long = CF_GLOBAL_COOLDOWN_MS) {
+        cfGlobalCooldownUntilMs = nowMonotonicMs() + durationMs
+    }
+
+    fun clearTemporaryCooldowns() {
+        cfTimeoutUntil.clear()
+        consecutiveCfFailures.set(0)
+        cfGlobalCooldownUntilMs = 0L
+    }
 
     fun recordCfSuccess() {
         consecutiveCfFailures.set(0)
@@ -224,7 +281,7 @@ object CfWebSocket {
         path: String = ProxyConstants.WS_PATH,
         timeoutMs: Long = 10_000L,
         bufferSize: Int = 256 * 1024,
-        splitClientHello: Boolean = false
+        tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
     ): Pair<RawWebSocket, String>? {
         val domains = candidates.toMutableList()
         val retrySingleDomain = secure && domains.size == 1
@@ -260,7 +317,7 @@ object CfWebSocket {
                     timeoutMs = attemptTimeout,
                     path = path,
                     secure = useTls,
-                    splitClientHello = useTls && splitClientHello,
+                    tlsSplitMode = if (useTls) tlsSplitMode else TlsSplitMode.OFF,
                     bufferSize = bufferSize
                 )
             } catch (e: Exception) {

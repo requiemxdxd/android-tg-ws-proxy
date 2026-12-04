@@ -30,12 +30,12 @@ data class RouteProbeResult(
  */
 object RouteDiagnostics {
 
-    private fun createProbeClient(tlsSplit: Boolean): OkHttpClient =
+    private fun createProbeClient(mode: TlsSplitMode): OkHttpClient =
         OkHttpClient.Builder()
             .dns(DnsResolver)
             .apply {
-                if (tlsSplit) {
-                    socketFactory(TlsSplitSocketFactory(64 * 1024))
+                if (mode.isSplitting) {
+                    socketFactory(TlsSplitSocketFactory(mode = mode, bufferSize = 64 * 1024))
                 }
             }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
@@ -45,29 +45,33 @@ object RouteDiagnostics {
             .followRedirects(false)
             .build()
 
-    private val probeClient: OkHttpClient by lazy { createProbeClient(false) }
-    private val splitProbeClient: OkHttpClient by lazy { createProbeClient(true) }
+    private val probeClients = java.util.concurrent.ConcurrentHashMap<TlsSplitMode, OkHttpClient>()
+    private fun clientFor(mode: TlsSplitMode): OkHttpClient {
+        val key = if (mode.isSplitting) mode else TlsSplitMode.OFF
+        return probeClients.computeIfAbsent(key) { createProbeClient(it) }
+    }
 
     suspend fun runAll(
         customCfDomains: List<String> = emptyList(),
         disableSecure: Boolean = false,
-        cfTlsSplit: Boolean = false
+        tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
     ): List<RouteProbeResult> = coroutineScope {
         val domainPool = if (customCfDomains.isNotEmpty()) {
             customCfDomains.take(3)
         } else {
             ProxyConstants.CFPROXY_DEFAULT_DOMAINS.shuffled().take(3)
         }
+        val effectiveSplit = if (tlsSplitMode.isSplitting) tlsSplitMode else TlsSplitMode.OFF
 
         val tasks = mutableListOf(
             async(Dispatchers.IO) { probeDirectWs(fronted = false) },
             async(Dispatchers.IO) { probeDirectWs(fronted = true) },
-            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, cfTlsSplit = false) },
+            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, tlsSplitMode = TlsSplitMode.OFF) },
             async(Dispatchers.IO) { probeDirectTcp() }
         )
         if (!disableSecure) {
-            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, cfTlsSplit = cfTlsSplit) })
-            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, cfTlsSplit = cfTlsSplit) })
+            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, tlsSplitMode = effectiveSplit) })
+            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, tlsSplitMode = effectiveSplit) })
         }
         tasks.awaitAll()
     }
@@ -129,8 +133,8 @@ object RouteDiagnostics {
         }
     }
 
-    private suspend fun probeCfH2(domains: List<String>, cfTlsSplit: Boolean): RouteProbeResult = withContext(Dispatchers.IO) {
-        val client = if (cfTlsSplit) splitProbeClient else probeClient
+    private suspend fun probeCfH2(domains: List<String>, tlsSplitMode: TlsSplitMode): RouteProbeResult = withContext(Dispatchers.IO) {
+        val client = clientFor(tlsSplitMode)
         var lastError = "Недоступно"
         var lastHost = ProxyLogger.censorDomains("kws2.${domains.firstOrNull().orEmpty()}")
         for (cfDomain in domains) {
@@ -144,7 +148,7 @@ object RouteDiagnostics {
                     val isH2 = resp.protocol == Protocol.HTTP_2
                     val ok = isH2 && (resp.code in 200..299 || resp.code == 405 || resp.code == 501)
                     if (ok) {
-                        val suffix = if (cfTlsSplit) " + Split" else ""
+                        val suffix = if (tlsSplitMode.isSplitting) " + ${tlsSplitMode.shortLabel}" else ""
                         return@withContext RouteProbeResult(
                             id = "cf_h2",
                             routeBadge = "CF H2",
@@ -166,7 +170,7 @@ object RouteDiagnostics {
     private suspend fun probeCfWs(
         domains: List<String>,
         secure: Boolean,
-        cfTlsSplit: Boolean
+        tlsSplitMode: TlsSplitMode
     ): RouteProbeResult = withContext(Dispatchers.IO) {
         val port = if (secure) 443 else 80
         val id = if (secure) "cf_ws_tls" else "cf_ws_http"
@@ -184,11 +188,11 @@ object RouteDiagnostics {
                     timeoutMs = 3_500L,
                     path = ProxyConstants.WS_PATH,
                     secure = secure,
-                    splitClientHello = secure && cfTlsSplit
+                    tlsSplitMode = if (secure) tlsSplitMode else TlsSplitMode.OFF
                 )
                 val rtt = (System.nanoTime() - started) / 1_000_000L
                 ws.closeNow()
-                val splitTag = if (secure && cfTlsSplit) " + Split" else ""
+                val splitTag = if (secure && tlsSplitMode.isSplitting) " + ${tlsSplitMode.shortLabel}" else ""
                 return@withContext RouteProbeResult(
                     id = id,
                     routeBadge = badge,

@@ -6,6 +6,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.requiemsystems.tgwsproxy.core.ProxyConfig
 import com.requiemsystems.tgwsproxy.core.ProxyConstants
+import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import kotlinx.coroutines.flow.first
 import java.security.SecureRandom
 
@@ -69,7 +70,7 @@ object ProxyController {
             cfProxyWorkerDomains = workerDomains,
             cfProxyH2Media = snap.cfH2MediaEnabled,
             disableSecure = snap.disableSecure,
-            cfTlsSplit = snap.cfTlsSplit,
+            tlsSplitMode = TlsSplitMode.fromPref(snap.tlsSplitMode),
             fakeTlsDomain = snap.fakeTlsDomain.trim(),
             proxyProtocol = false,
             forceTestDc = false,

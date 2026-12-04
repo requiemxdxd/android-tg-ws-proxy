@@ -2,6 +2,7 @@ package com.requiemsystems.tgwsproxy
 
 import com.requiemsystems.tgwsproxy.core.AesCtrStream
 import com.requiemsystems.tgwsproxy.core.AppUpdater
+import com.requiemsystems.tgwsproxy.core.CfBalancer
 import com.requiemsystems.tgwsproxy.core.CfH2Pool
 import com.requiemsystems.tgwsproxy.core.CfWebSocket
 import com.requiemsystems.tgwsproxy.core.FakeTls
@@ -12,6 +13,7 @@ import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.ProxyStats
 import com.requiemsystems.tgwsproxy.core.RawWebSocket
+import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.core.TlsSplitRelay
 import com.requiemsystems.tgwsproxy.core.TlsSplitSocket
 import com.requiemsystems.tgwsproxy.core.hexToBytes
@@ -355,7 +357,7 @@ class ProxyCoreTest {
             }
             serverThread.start()
 
-            TlsSplitSocket(32 * 1024).use { client ->
+            TlsSplitSocket(TlsSplitMode.SNI, 32 * 1024).use { client ->
                 client.soTimeout = 3_000
                 client.connect(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), server.localPort), 3_000)
                 client.getOutputStream().write(clientHello)
@@ -374,6 +376,122 @@ class ProxyCoreTest {
             assertArrayEquals(clientHello, received.toByteArray())
             assertTrue("Expected ClientHello to arrive in >= 2 chunks, got $chunks", chunks.size >= 2)
         }
+    }
+
+    @Test
+    fun testTlsRecordFragmentationAndHeader2BModes() {
+        val host = "kws2.pclead.co.uk"
+        val clientHello = buildSyntheticTlsClientHello(host)
+        val records = TlsSplitRelay.splitIntoTwoTlsRecords(clientHello, clientHello.size)
+        assertNotNull("Expected valid 2-record TLS fragmentation", records)
+
+        val (rec1, rec2) = records!!
+        assertEquals(0x16, rec1[0].toInt() and 0xFF)
+        assertEquals(0x03, rec1[1].toInt() and 0xFF)
+        assertEquals(0x16, rec2[0].toInt() and 0xFF)
+        assertEquals(0x03, rec2[1].toInt() and 0xFF)
+        val len1 = ((rec1[3].toInt() and 0xFF) shl 8) or (rec1[4].toInt() and 0xFF)
+        val len2 = ((rec2[3].toInt() and 0xFF) shl 8) or (rec2[4].toInt() and 0xFF)
+        assertEquals(rec1.size - 5, len1)
+        assertEquals(rec2.size - 5, len2)
+        // Reassembled handshake payload across both TLS records must match original ClientHello payload byte-for-byte
+        val reassembledPayload = rec1.copyOfRange(5, rec1.size) + rec2.copyOfRange(5, rec2.size)
+        assertArrayEquals(clientHello.copyOfRange(5, clientHello.size), reassembledPayload)
+
+        // End-to-end loopback test for TLS_RECORD mode
+        val expectedWireBytes = rec1 + rec2
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val received = java.io.ByteArrayOutputStream()
+            val serverThread = Thread {
+                server.accept().use { peer ->
+                    peer.soTimeout = 3_000
+                    val inp = peer.getInputStream()
+                    val buf = ByteArray(2048)
+                    while (received.size() < expectedWireBytes.size) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        received.write(buf, 0, n)
+                    }
+                    peer.getOutputStream().write("REC_OK".toByteArray())
+                    peer.getOutputStream().flush()
+                }
+            }
+            serverThread.start()
+
+            TlsSplitSocket(TlsSplitMode.TLS_RECORD, 32 * 1024).use { client ->
+                client.soTimeout = 3_000
+                client.connect(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), server.localPort), 3_000)
+                client.getOutputStream().write(clientHello)
+                client.getOutputStream().flush()
+                val reply = ByteArray(6)
+                var readTotal = 0
+                while (readTotal < reply.size) {
+                    val n = client.getInputStream().read(reply, readTotal, reply.size - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                assertEquals("REC_OK", String(reply, 0, readTotal))
+            }
+            serverThread.join(3_000)
+            assertArrayEquals(expectedWireBytes, received.toByteArray())
+        }
+
+        // End-to-end loopback test for HEADER_2B mode
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val chunks = mutableListOf<Int>()
+            val received = java.io.ByteArrayOutputStream()
+            val serverThread = Thread {
+                server.accept().use { peer ->
+                    peer.soTimeout = 3_000
+                    val inp = peer.getInputStream()
+                    val buf = ByteArray(2048)
+                    while (received.size() < clientHello.size) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        chunks.add(n)
+                        received.write(buf, 0, n)
+                    }
+                    peer.getOutputStream().write("H2B_OK".toByteArray())
+                    peer.getOutputStream().flush()
+                }
+            }
+            serverThread.start()
+
+            TlsSplitSocket(TlsSplitMode.HEADER_2B, 32 * 1024).use { client ->
+                client.soTimeout = 3_000
+                client.connect(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), server.localPort), 3_000)
+                client.getOutputStream().write(clientHello)
+                client.getOutputStream().flush()
+                val reply = ByteArray(6)
+                var readTotal = 0
+                while (readTotal < reply.size) {
+                    val n = client.getInputStream().read(reply, readTotal, reply.size - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                assertEquals("H2B_OK", String(reply, 0, readTotal))
+            }
+            serverThread.join(3_000)
+            assertArrayEquals(clientHello, received.toByteArray())
+            assertTrue("Expected HEADER_2B to split into >= 2 chunks, got $chunks", chunks.size >= 2)
+        }
+    }
+
+    @Test
+    fun testCfBalancerRankingAndDemotion() {
+        val balancer = CfBalancer().apply {
+            updateDomainsList(listOf("a.example", "b.example", "c.example"))
+        }
+        balancer.applyRankedDomains(listOf("c.example", "b.example"))
+        val ranked = balancer.getDomainsForDc(2)
+        assertEquals("c.example", ranked[0])
+        assertEquals("b.example", ranked[1])
+        assertEquals("a.example", ranked[2])
+
+        balancer.demoteDomain(2, "c.example")
+        val afterDemote = balancer.getDomainsForDc(2)
+        assertEquals("b.example", afterDemote[0])
+        assertEquals("c.example", afterDemote.last())
     }
 
     @Test

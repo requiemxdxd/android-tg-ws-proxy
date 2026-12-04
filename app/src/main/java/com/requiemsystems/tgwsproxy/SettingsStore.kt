@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -59,7 +60,7 @@ data class AppSettings(
     val cfproxyEnabled: Boolean = true,
     val cfH2MediaEnabled: Boolean = true,
     val disableSecure: Boolean = false,
-    val cfTlsSplit: Boolean = false,
+    val tlsSplitMode: String = TlsSplitMode.AUTO.prefValue,
     val customCfDomainEnabled: Boolean = false,
     val customCfDomain: String = "",
     val cfWorkerDomains: String = "",
@@ -106,6 +107,7 @@ class SettingsStore(private val context: Context) {
         val CF_H2_MEDIA_ENABLED = booleanPreferencesKey("cf_h2_media_enabled")
         val DISABLE_SECURE = booleanPreferencesKey("disable_secure")
         val CF_TLS_SPLIT = booleanPreferencesKey("cf_tls_split")
+        val TLS_SPLIT_MODE = stringPreferencesKey("tls_split_mode")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
         val CF_WORKER_DOMAINS = stringPreferencesKey("cf_worker_domains")
@@ -145,7 +147,8 @@ class SettingsStore(private val context: Context) {
         cfproxyEnabled = this[Keys.CFPROXY_ENABLED] ?: true,
         cfH2MediaEnabled = this[Keys.CF_H2_MEDIA_ENABLED] ?: true,
         disableSecure = this[Keys.DISABLE_SECURE] ?: false,
-        cfTlsSplit = this[Keys.CF_TLS_SPLIT] ?: false,
+        tlsSplitMode = this[Keys.TLS_SPLIT_MODE]
+            ?: if (this[Keys.CF_TLS_SPLIT] == true) TlsSplitMode.SNI.prefValue else TlsSplitMode.AUTO.prefValue,
         customCfDomainEnabled = this[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false,
         customCfDomain = this[Keys.CUSTOM_CF_DOMAIN] ?: "",
         cfWorkerDomains = this[Keys.CF_WORKER_DOMAINS] ?: "",
@@ -246,7 +249,7 @@ class SettingsStore(private val context: Context) {
         cfproxyEnabled: Boolean,
         cfH2MediaEnabled: Boolean,
         disableSecure: Boolean,
-        cfTlsSplit: Boolean,
+        tlsSplitMode: String,
         customCfDomainEnabled: Boolean,
         customCfDomain: String,
         cfWorkerDomains: String,
@@ -274,7 +277,8 @@ class SettingsStore(private val context: Context) {
             it[Keys.CFPROXY_ENABLED] = cfproxyEnabled
             it[Keys.CF_H2_MEDIA_ENABLED] = cfH2MediaEnabled
             it[Keys.DISABLE_SECURE] = disableSecure
-            it[Keys.CF_TLS_SPLIT] = cfTlsSplit
+            it[Keys.TLS_SPLIT_MODE] = tlsSplitMode
+            it[Keys.CF_TLS_SPLIT] = TlsSplitMode.fromPref(tlsSplitMode).isSplitting
             it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
             it[Keys.CUSTOM_CF_DOMAIN] = customCfDomain
             it[Keys.CF_WORKER_DOMAINS] = cfWorkerDomains

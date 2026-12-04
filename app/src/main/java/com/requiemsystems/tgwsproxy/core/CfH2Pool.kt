@@ -60,7 +60,7 @@ private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 class CfH2Pool(
     private val balancer: CfBalancer,
     private val stats: ProxyStats,
-    private val tlsSplit: Boolean = false
+    initialTlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
 ) {
     companion object {
         const val MAX_PACKET = 4 * 1024 * 1024
@@ -269,12 +269,19 @@ class CfH2Pool(
         maxRequestsPerHost = MAX_LANE_REQUESTS
     }
 
-    private val baseClient: OkHttpClient by lazy {
+    @Volatile
+    private var activeSplitMode: TlsSplitMode =
+        if (initialTlsSplitMode.isSplitting) initialTlsSplitMode else TlsSplitMode.OFF
+
+    @Volatile
+    private var activeClient: OkHttpClient = buildClient(activeSplitMode)
+
+    private fun buildClient(mode: TlsSplitMode): OkHttpClient =
         OkHttpClient.Builder()
             .dns(DnsResolver)
             .apply {
-                if (tlsSplit) {
-                    socketFactory(TlsSplitSocketFactory(256 * 1024))
+                if (mode.isSplitting) {
+                    socketFactory(TlsSplitSocketFactory(mode = mode, bufferSize = 256 * 1024))
                 }
             }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
@@ -303,6 +310,22 @@ class CfH2Pool(
                 }
             }
             .build()
+
+    fun updateTlsSplitMode(mode: TlsSplitMode) {
+        val resolved = if (mode.isSplitting) mode else TlsSplitMode.OFF
+        if (resolved == activeSplitMode) return
+        activeSplitMode = resolved
+        activeClient = buildClient(resolved)
+        failedUntilMs.clear()
+        setupRetryAfterMs.clear()
+    }
+
+    suspend fun evictIdleAndClearCooldowns() {
+        failedUntilMs.clear()
+        setupRetryAfterMs.clear()
+        withContext(Dispatchers.IO) {
+            runCatching { sharedConnectionPool.evictAll() }
+        }
     }
 
     suspend fun open(dc: Int, label: String): HttpChannel? {
@@ -342,7 +365,7 @@ class CfH2Pool(
                 if (monoMs() < cooldownUntil) return@withLock null
 
                 if (lane == null || lane.isClosed) {
-                    val candidate = HttpLane(host, nextLaneId.incrementAndGet(), baseClient, stats)
+                    val candidate = HttpLane(host, nextLaneId.incrementAndGet(), activeClient, stats)
                     try {
                         candidate.preflight()
                     } catch (e: CancellationException) {

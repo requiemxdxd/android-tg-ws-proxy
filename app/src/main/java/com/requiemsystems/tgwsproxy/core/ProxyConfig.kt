@@ -202,7 +202,7 @@ data class ProxyConfig(
     val cfProxyWorkerDomains: List<String> = emptyList(),
     val cfProxyH2Media: Boolean = true,
     val disableSecure: Boolean = false,
-    val cfTlsSplit: Boolean = false,
+    val tlsSplitMode: TlsSplitMode = TlsSplitMode.AUTO,
     val fakeTlsDomain: String = "",
     val proxyProtocol: Boolean = false,
     val forceTestDc: Boolean = false,

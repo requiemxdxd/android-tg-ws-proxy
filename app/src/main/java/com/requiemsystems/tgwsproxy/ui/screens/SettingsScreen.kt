@@ -70,6 +70,7 @@ import com.requiemsystems.tgwsproxy.ProxyController
 import com.requiemsystems.tgwsproxy.ProxyService
 import com.requiemsystems.tgwsproxy.R
 import com.requiemsystems.tgwsproxy.SettingsStore
+import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSegmentedRow
@@ -110,7 +111,7 @@ fun SettingsScreen(
     var cfEnabled by remember { mutableStateOf(saved.cfproxyEnabled) }
     var h2Media by remember { mutableStateOf(saved.cfH2MediaEnabled) }
     var disableSecure by remember { mutableStateOf(saved.disableSecure) }
-    var cfTlsSplit by remember { mutableStateOf(saved.cfTlsSplit) }
+    var tlsSplitMode by remember { mutableStateOf(saved.tlsSplitMode) }
     var customCfEnabled by remember { mutableStateOf(saved.customCfDomainEnabled) }
     var customCf by remember { mutableStateOf(saved.customCfDomain) }
     var cfWorker by remember { mutableStateOf(saved.cfWorkerDomains) }
@@ -142,7 +143,7 @@ fun SettingsScreen(
         saved.cfproxyEnabled,
         saved.cfH2MediaEnabled,
         saved.disableSecure,
-        saved.cfTlsSplit,
+        saved.tlsSplitMode,
         saved.customCfDomainEnabled,
         saved.customCfDomain,
         saved.cfWorkerDomains,
@@ -170,7 +171,7 @@ fun SettingsScreen(
         cfEnabled = saved.cfproxyEnabled
         h2Media = saved.cfH2MediaEnabled
         disableSecure = saved.disableSecure
-        cfTlsSplit = saved.cfTlsSplit
+        tlsSplitMode = saved.tlsSplitMode
         customCfEnabled = saved.customCfDomainEnabled
         customCf = saved.customCfDomain
         cfWorker = saved.cfWorkerDomains
@@ -178,6 +179,17 @@ fun SettingsScreen(
     }
 
     val poolOptions = remember { listOf(0 to "0", 2 to "2", 4 to "4", 6 to "6") }
+    val splitAutoLabel = stringResource(R.string.tls_split_auto)
+    val splitOffLabel = stringResource(R.string.tls_split_off)
+    val tlsSplitOptions = remember(splitAutoLabel, splitOffLabel) {
+        listOf(
+            TlsSplitMode.AUTO.prefValue to splitAutoLabel,
+            TlsSplitMode.OFF.prefValue to splitOffLabel,
+            TlsSplitMode.TLS_RECORD.prefValue to "Rec",
+            TlsSplitMode.SNI.prefValue to "SNI",
+            TlsSplitMode.HEADER_2B.prefValue to "2B"
+        )
+    }
     val themeSystemLabel = stringResource(R.string.theme_system)
     val themeLightLabel = stringResource(R.string.theme_light)
     val themeDarkLabel = stringResource(R.string.theme_dark)
@@ -218,7 +230,7 @@ fun SettingsScreen(
                         cfproxyEnabled = cfEnabled,
                         cfH2MediaEnabled = h2Media,
                         disableSecure = disableSecure,
-                        cfTlsSplit = cfTlsSplit,
+                        tlsSplitMode = tlsSplitMode,
                         customCfDomainEnabled = customCfEnabled,
                         customCfDomain = customCf.trim(),
                         cfWorkerDomains = cfWorker.trim(),
@@ -414,13 +426,27 @@ fun SettingsScreen(
                 onCheckedChange = { disableSecure = it }
             )
 
-            ExpressiveToggleRow(
-                title = stringResource(R.string.cf_tls_split_title),
-                subtitle = stringResource(R.string.cf_tls_split_subtitle),
-                checked = cfTlsSplit,
-                enabled = cfEnabled && !disableSecure,
-                onCheckedChange = { cfTlsSplit = it }
-            )
+            val tlsSplitEnabled = cfEnabled && !disableSecure
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.cf_tls_split_title),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (tlsSplitEnabled) cs.onSurface else cs.onSurface.copy(alpha = 0.45f)
+                    )
+                    Text(
+                        text = stringResource(R.string.cf_tls_split_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (tlsSplitEnabled) cs.onSurfaceVariant else cs.onSurfaceVariant.copy(alpha = 0.45f)
+                    )
+                }
+                ExpressiveSegmentedRow(
+                    items = tlsSplitOptions,
+                    selected = tlsSplitMode,
+                    onSelect = { tlsSplitMode = it },
+                    enabled = tlsSplitEnabled
+                )
+            }
 
             ExpressiveToggleRow(
                 title = stringResource(R.string.custom_cf_domain_title),
