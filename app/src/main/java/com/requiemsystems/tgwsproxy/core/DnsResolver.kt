@@ -13,7 +13,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object DnsResolver : Dns {
-    private const val CACHE_TTL_MS = 5 * 60 * 1000L
+    // 20-minute TTL avoids redundant DNS wakeups on reconnects; cleared immediately on network switch
+    private const val CACHE_TTL_MS = 20 * 60 * 1000L
 
     private data class CacheEntry(val addresses: List<InetAddress>, val expiresAtMs: Long)
 

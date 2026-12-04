@@ -27,13 +27,15 @@ private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 class WsPool(
     private val scope: CoroutineScope,
     private val config: ProxyConfig,
-    private val stats: ProxyStats
+    private val stats: ProxyStats,
+    private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 45_000L
-        private const val WS_POOL_CHECK_INTERVAL_MS = 5_000L
-        private const val REFILL_BACKOFF_INITIAL_MS = 1_000L
-        private const val REFILL_BACKOFF_MAX_MS = 45_000L
+        private const val WS_POOL_MAX_AGE_MS = 60_000L
+        private const val WS_POOL_CHECK_INTERVAL_MS = 15_000L
+        private const val WS_POOL_IDLE_CHECK_MS = 30_000L
+        private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
+        private const val REFILL_BACKOFF_MAX_MS = 20 * 60_000L
     }
 
     data class Key(val dc: Int, val isMedia: Boolean, val isTestDc: Boolean) {
@@ -119,21 +121,27 @@ class WsPool(
     }
 
     /**
-     * Discards potentially NAT-dropped idle sockets and clears stale Doze backoffs on wakeup,
-     * then immediately starts fresh background refills.
+     * Discards potentially NAT-dropped idle sockets on wakeup.
+     * Preserves backoff for routes that repeatedly failed on the current ISP (e.g. blocked 149.154.167.220:443)
+     * so waking up doesn't hammer dead ports; only network switch clears those backoffs.
      */
     suspend fun flushIdleOnWakeup() {
         val stale = ArrayList<RawWebSocket>()
+        var shouldWarm = false
         mutex.withLock {
             for (bucket in idle.values) {
                 for (e in bucket) stale.add(e.ws)
                 bucket.clear()
             }
-            refillFailures.clear()
-            refillAfterMs.clear()
+            val blockedAll = refillFailures.isNotEmpty() && refillFailures.values.all { it >= 2 }
+            if (!blockedAll) {
+                refillFailures.entries.removeAll { it.value < 2 }
+                refillAfterMs.entries.removeAll { (k, _) -> (refillFailures[k] ?: 0) < 2 }
+                shouldWarm = true
+            }
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
-        if (scope.isActive) {
+        if (shouldWarm && scope.isActive) {
             warmup()
         }
     }
@@ -275,18 +283,23 @@ class WsPool(
                             routeBadge = "WS Pool"
                         )
                     }
-                    if (kept.size < config.poolSize) {
+                    val proxyIdle = isIdleProvider()
+                    if (!proxyIdle && kept.size < config.poolSize) {
                         scheduleRefillLocked(key, targetIp, domains)
                     }
-                    var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
-                    if (kept.isNotEmpty()) {
-                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS })
+                    if (proxyIdle) {
+                        sleepMs = WS_POOL_IDLE_CHECK_MS
+                    } else {
+                        var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
+                        if (kept.isNotEmpty()) {
+                            wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS })
+                        }
+                        val retryAt = refillAfterMs[key] ?: 0L
+                        if (refilling[key]?.isActive != true && retryAt > now) {
+                            wakeAt = minOf(wakeAt, retryAt)
+                        }
+                        sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
-                    val retryAt = refillAfterMs[key] ?: 0L
-                    if (refilling[key]?.isActive != true && retryAt > now) {
-                        wakeAt = minOf(wakeAt, retryAt)
-                    }
-                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(100L)
                 }
                 expired.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
                 delay(sleepMs)
@@ -346,15 +359,17 @@ class WsPool(
 class CfWorkerPool(
     private val scope: CoroutineScope,
     private val config: ProxyConfig,
-    private val stats: ProxyStats
+    private val stats: ProxyStats,
+    private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 45_000L
-        private const val WS_POOL_CHECK_INTERVAL_MS = 5_000L
+        private const val WS_POOL_MAX_AGE_MS = 60_000L
+        private const val WS_POOL_CHECK_INTERVAL_MS = 15_000L
+        private const val WS_POOL_IDLE_CHECK_MS = 30_000L
         private const val PER_DC_LIMIT = 1
-        private const val REFILL_BACKOFF_INITIAL_MS = 1_000L
-        private const val REFILL_BACKOFF_MAX_MS = 45_000L
-        private const val FAILURE_COOLDOWN_MS = 45_000L
+        private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
+        private const val REFILL_BACKOFF_MAX_MS = 15 * 60_000L
+        private const val FAILURE_COOLDOWN_MS = 60_000L
     }
 
     private data class Entry(val ws: RawWebSocket, val createdMs: Long, val workerDomain: String)
@@ -503,21 +518,27 @@ class CfWorkerPool(
     }
 
     /**
-     * Discards potentially NAT-dropped idle sockets and clears stale Doze backoffs on wakeup,
-     * then immediately starts fresh background refills.
+     * Discards potentially NAT-dropped idle sockets on wakeup.
+     * Preserves backoff for routes that repeatedly failed on the current ISP (e.g. blocked 149.154.167.220:443)
+     * so waking up doesn't hammer dead ports; only network switch clears those backoffs.
      */
     suspend fun flushIdleOnWakeup() {
         val stale = ArrayList<RawWebSocket>()
+        var shouldWarm = false
         mutex.withLock {
             for (bucket in idle.values) {
                 for (e in bucket) stale.add(e.ws)
                 bucket.clear()
             }
-            refillFailures.clear()
-            refillAfterMs.clear()
+            val blockedAll = refillFailures.isNotEmpty() && refillFailures.values.all { it >= 2 }
+            if (!blockedAll) {
+                refillFailures.entries.removeAll { it.value < 2 }
+                refillAfterMs.entries.removeAll { (k, _) -> (refillFailures[k] ?: 0) < 2 }
+                shouldWarm = true
+            }
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
-        if (scope.isActive) {
+        if (shouldWarm && scope.isActive) {
             warmup()
         }
     }
@@ -651,18 +672,23 @@ class CfWorkerPool(
                         }
                     }
                     idle[dc] = kept
-                    if (kept.size < min(config.poolSize, PER_DC_LIMIT)) {
+                    val proxyIdle = isIdleProvider()
+                    if (!proxyIdle && kept.size < min(config.poolSize, PER_DC_LIMIT)) {
                         scheduleRefillLocked(dc, fallbackDst, workerDomains)
                     }
-                    var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
-                    if (kept.isNotEmpty()) {
-                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS })
+                    if (proxyIdle) {
+                        sleepMs = WS_POOL_IDLE_CHECK_MS
+                    } else {
+                        var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
+                        if (kept.isNotEmpty()) {
+                            wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS })
+                        }
+                        val retryAt = refillAfterMs[dc] ?: 0L
+                        if (refilling[dc]?.isActive != true && retryAt > now) {
+                            wakeAt = minOf(wakeAt, retryAt)
+                        }
+                        sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
-                    val retryAt = refillAfterMs[dc] ?: 0L
-                    if (refilling[dc]?.isActive != true && retryAt > now) {
-                        wakeAt = minOf(wakeAt, retryAt)
-                    }
-                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(100L)
                 }
                 expired.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
                 delay(sleepMs)
@@ -689,14 +715,16 @@ class CfWsPool(
     private val stats: ProxyStats,
     private val tlsSplitProvider: () -> TlsSplitMode = {
         if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
-    }
+    },
+    private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val CF_WS_POOL_MAX_AGE_MS = 40_000L
-        private const val CF_WS_CHECK_INTERVAL_MS = 5_000L
+        private const val CF_WS_POOL_MAX_AGE_MS = 60_000L
+        private const val CF_WS_CHECK_INTERVAL_MS = 15_000L
+        private const val CF_WS_IDLE_CHECK_MS = 30_000L
         private const val CF_WS_PER_DC_TARGET = 2
         private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
-        private const val REFILL_BACKOFF_MAX_MS = 45_000L
+        private const val REFILL_BACKOFF_MAX_MS = 10 * 60_000L
     }
 
     private data class Entry(val ws: RawWebSocket, val domain: String, val createdMs: Long)
@@ -840,18 +868,23 @@ class CfWsPool(
                         }
                     }
                     idle[dc] = kept
-                    if (kept.size < targetForDc(dc)) {
+                    val proxyIdle = isIdleProvider()
+                    if (!proxyIdle && kept.size < targetForDc(dc)) {
                         scheduleRefillLocked(dc)
                     }
-                    var wakeAt = now + CF_WS_CHECK_INTERVAL_MS
-                    if (kept.isNotEmpty()) {
-                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + CF_WS_POOL_MAX_AGE_MS })
+                    if (proxyIdle) {
+                        sleepMs = CF_WS_IDLE_CHECK_MS
+                    } else {
+                        var wakeAt = now + CF_WS_CHECK_INTERVAL_MS
+                        if (kept.isNotEmpty()) {
+                            wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + CF_WS_POOL_MAX_AGE_MS })
+                        }
+                        val retryAt = refillAfterMs[dc] ?: 0L
+                        if (refilling[dc]?.isActive != true && retryAt > now) {
+                            wakeAt = minOf(wakeAt, retryAt)
+                        }
+                        sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
-                    val retryAt = refillAfterMs[dc] ?: 0L
-                    if (refilling[dc]?.isActive != true && retryAt > now) {
-                        wakeAt = minOf(wakeAt, retryAt)
-                    }
-                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(250L)
                 }
                 expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
                 delay(sleepMs)
@@ -943,13 +976,15 @@ class CfWsPool(
  */
 class TcpWarmPool(
     private val scope: CoroutineScope,
-    private val config: ProxyConfig
+    private val config: ProxyConfig,
+    private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val TCP_POOL_MAX_AGE_MS = 35_000L
-        private const val TCP_CHECK_INTERVAL_MS = 5_000L
+        private const val TCP_POOL_MAX_AGE_MS = 55_000L
+        private const val TCP_CHECK_INTERVAL_MS = 15_000L
+        private const val TCP_IDLE_CHECK_MS = 30_000L
         private const val REFILL_BACKOFF_INITIAL_MS = 3_000L
-        private const val REFILL_BACKOFF_MAX_MS = 45_000L
+        private const val REFILL_BACKOFF_MAX_MS = 15 * 60_000L
     }
 
     private data class Entry(val socket: Socket, val createdMs: Long)
@@ -1130,18 +1165,23 @@ class TcpWarmPool(
                         }
                     }
                     idle[key] = kept
-                    if (kept.isEmpty()) {
+                    val proxyIdle = isIdleProvider()
+                    if (!proxyIdle && kept.isEmpty()) {
                         scheduleRefillLocked(key)
                     }
-                    var wakeAt = now + TCP_CHECK_INTERVAL_MS
-                    if (kept.isNotEmpty()) {
-                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + TCP_POOL_MAX_AGE_MS })
+                    if (proxyIdle) {
+                        sleepMs = TCP_IDLE_CHECK_MS
+                    } else {
+                        var wakeAt = now + TCP_CHECK_INTERVAL_MS
+                        if (kept.isNotEmpty()) {
+                            wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + TCP_POOL_MAX_AGE_MS })
+                        }
+                        val retryAt = refillAfterMs[key] ?: 0L
+                        if (refilling[key]?.isActive != true && retryAt > now) {
+                            wakeAt = minOf(wakeAt, retryAt)
+                        }
+                        sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
-                    val retryAt = refillAfterMs[key] ?: 0L
-                    if (refilling[key]?.isActive != true && retryAt > now) {
-                        wakeAt = minOf(wakeAt, retryAt)
-                    }
-                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(250L)
                 }
                 expired.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
                 delay(sleepMs)

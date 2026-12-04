@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
@@ -26,14 +27,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class ProxyLiveMetrics(
@@ -56,6 +61,9 @@ data class ProxyLiveMetrics(
 class ProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private val wakeLockHeld = AtomicBoolean(false)
+    private val wakeLockLastAcquireMs = AtomicLong(0L)
+    private val wakeLockLock = Any()
     private var statsJob: Job? = null
     private var proxyServer: TgWsProxyServer? = null
     private var networkMonitor: NetworkMonitor? = null
@@ -75,10 +83,13 @@ class ProxyService : Service() {
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "tg_ws_proxy_service_channel"
 
-        private const val WAKELOCK_TIMEOUT_MS = 30L * 60 * 1000
-        private const val WAKELOCK_REFRESH_MS = 25L * 60 * 1000
-        private const val STATS_UPDATE_MS = 1_000L
-        private const val NOTIFICATION_MIN_UPDATE_MS = 3_000L
+        private const val WAKELOCK_LEASE_MS = 60_000L
+        private const val WAKELOCK_REFRESH_THRESHOLD_MS = 30_000L
+        private const val WAKELOCK_IDLE_RELEASE_MS = 45_000L
+        private const val STATS_UI_VISIBLE_MS = 1_000L
+        private const val STATS_BG_ACTIVE_MS = 5_000L
+        private const val STATS_BG_IDLE_MS = 15_000L
+        private const val NOTIFICATION_MIN_UPDATE_MS = 4_000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -170,9 +181,9 @@ class ProxyService : Service() {
                 return
             }
 
-            acquireWakeLock()
+            touchWakeLock()
 
-            val server = TgWsProxyServer(config)
+            val server = TgWsProxyServer(config, onTrafficActivity = ::touchWakeLock)
             try {
                 server.start()
                 proxyServer = server
@@ -245,47 +256,75 @@ class ProxyService : Service() {
     private fun startStatsLoop(server: TgWsProxyServer) {
         stopStatsLoop()
         statsJob = serviceScope.launch {
-            launch {
-                while (isActive) {
-                    delay(WAKELOCK_REFRESH_MS)
-                    refreshWakeLock()
-                }
-            }
             var prevUp = 0L
             var prevDown = 0L
+            var prevActive = -1L
+            var prevSampleMs = SystemClock.elapsedRealtime()
             while (isActive && _isRunning.value) {
-                delay(STATS_UPDATE_MS)
+                val uiVisible = _liveMetrics.subscriptionCount.value > 0
+                val trafficIdle = server.isTrafficIdle()
+
+                // Release PARTIAL_WAKE_LOCK during idle so Android CPU enters deep sleep
+                if (server.isTrafficIdle(WAKELOCK_IDLE_RELEASE_MS) && wakeLockHeld.get()) {
+                    releaseWakeLock()
+                }
+
+                val intervalMs = when {
+                    uiVisible -> STATS_UI_VISIBLE_MS
+                    !trafficIdle -> STATS_BG_ACTIVE_MS
+                    else -> STATS_BG_IDLE_MS
+                }
+                if (uiVisible) {
+                    delay(intervalMs)
+                } else {
+                    withTimeoutOrNull(intervalMs) {
+                        _liveMetrics.subscriptionCount.first { it > 0 }
+                    }
+                }
+
+                val nowMs = SystemClock.elapsedRealtime()
+                val elapsedSec = ((nowMs - prevSampleMs).coerceAtLeast(250L)) / 1000.0
+                prevSampleMs = nowMs
+
                 val st = server.stats
                 val up = st.bytesUp.get()
                 val down = st.bytesDown.get()
-                val speedUp = (up - prevUp).coerceAtLeast(0L)
-                val speedDown = (down - prevDown).coerceAtLeast(0L)
+                val active = st.connectionsActive.get()
+                val trafficChanged = (up != prevUp) || (down != prevDown) || (active != prevActive)
+                val speedUp = ((up - prevUp).coerceAtLeast(0L) / elapsedSec).toLong()
+                val speedDown = ((down - prevDown).coerceAtLeast(0L) / elapsedSec).toLong()
                 prevUp = up
                 prevDown = down
+                prevActive = active
 
-                val active = st.connectionsActive.get()
-                val next = ProxyLiveMetrics(
-                    bytesUp = up,
-                    bytesDown = down,
-                    speedUpBps = speedUp,
-                    speedDownBps = speedDown,
-                    activeConnections = active,
-                    wsConnections = st.connectionsWs.get(),
-                    h2Connections = st.connectionsH2.get(),
-                    cfConnections = st.connectionsCfProxy.get(),
-                    tcpConnections = st.connectionsTcpFallback.get(),
-                    activeRoutes = st.recentRoutes(),
-                    activePort = server.config.port,
-                    routeFailures = st.routeFailures.get(),
-                    autoTuneSummary = server.currentAutoTuneSummary(),
-                    activeRouteMode = server.currentRouteModeBadge()
-                )
-                if (_liveMetrics.value != next) {
-                    _liveMetrics.value = next
+                val visibleNow = _liveMetrics.subscriptionCount.value > 0
+                if (visibleNow) {
+                    val next = ProxyLiveMetrics(
+                        bytesUp = up,
+                        bytesDown = down,
+                        speedUpBps = speedUp,
+                        speedDownBps = speedDown,
+                        activeConnections = active,
+                        wsConnections = st.connectionsWs.get(),
+                        h2Connections = st.connectionsH2.get(),
+                        cfConnections = st.connectionsCfProxy.get(),
+                        tcpConnections = st.connectionsTcpFallback.get(),
+                        activeRoutes = st.recentRoutes(),
+                        activePort = server.config.port,
+                        routeFailures = st.routeFailures.get(),
+                        autoTuneSummary = server.currentAutoTuneSummary(),
+                        activeRouteMode = server.currentRouteModeBadge()
+                    )
+                    if (_liveMetrics.value != next) {
+                        _liveMetrics.value = next
+                    }
                 }
-                val totalStr = ProxyConstants.humanBytes(up + down)
-                val text = getString(R.string.notification_traffic, totalStr, active.toInt())
-                updateNotification(text)
+
+                if (trafficChanged) {
+                    val totalStr = ProxyConstants.humanBytes(up + down)
+                    val text = getString(R.string.notification_traffic, totalStr, active.toInt())
+                    updateNotification(text)
+                }
             }
         }
     }
@@ -328,25 +367,43 @@ class ProxyService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
-        runCatching {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            wakeLock?.let { if (it.isHeld) it.release() }
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TgWsProxy::ServiceWakeLock").apply {
-                acquire(WAKELOCK_TIMEOUT_MS)
+    /**
+     * Adaptive WakeLock: acquired lazily on real Telegram traffic with a short 60s lease,
+     * refreshed at most once every 30s while traffic flows, and released automatically after 45s idle.
+     */
+    private fun touchWakeLock() {
+        val now = SystemClock.elapsedRealtime()
+        if (wakeLockHeld.get() && (now - wakeLockLastAcquireMs.get()) < WAKELOCK_REFRESH_THRESHOLD_MS) {
+            return
+        }
+        synchronized(wakeLockLock) {
+            val nowLocked = SystemClock.elapsedRealtime()
+            if (wakeLockHeld.get() && (nowLocked - wakeLockLastAcquireMs.get()) < WAKELOCK_REFRESH_THRESHOLD_MS) {
+                return
+            }
+            runCatching {
+                val wl = wakeLock ?: run {
+                    val pm = getSystemService(POWER_SERVICE) as PowerManager
+                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TgWsProxy::ServiceWakeLock").apply {
+                        setReferenceCounted(false)
+                        wakeLock = this
+                    }
+                }
+                wl.acquire(WAKELOCK_LEASE_MS)
+                wakeLockLastAcquireMs.set(nowLocked)
+                wakeLockHeld.set(true)
             }
         }
     }
 
-    private fun refreshWakeLock() {
-        acquireWakeLock()
-    }
-
     private fun releaseWakeLock() {
-        runCatching {
-            wakeLock?.let { if (it.isHeld) it.release() }
+        synchronized(wakeLockLock) {
+            runCatching {
+                wakeLock?.let { if (it.isHeld) it.release() }
+            }
+            wakeLockHeld.set(false)
+            wakeLockLastAcquireMs.set(0L)
         }
-        wakeLock = null
     }
 
     private fun updateRunningState(running: Boolean) {

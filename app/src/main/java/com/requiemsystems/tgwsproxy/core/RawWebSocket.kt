@@ -208,8 +208,19 @@ class RawWebSocket private constructor(
         const val MAX_MESSAGE_LEN = 16 * 1024 * 1024
         const val CLOSE_TIMEOUT_MS = 2_000L
 
+        private val sharedSslContext: SSLContext by lazy {
+            SSLContext.getInstance("TLS").apply {
+                init(null, null, null)
+                // Enable larger TLS 1.3 PSK / session ticket cache for 1-RTT reconnects after idle
+                runCatching {
+                    clientSessionContext?.sessionCacheSize = 64
+                    clientSessionContext?.sessionTimeout = 3600
+                }
+            }
+        }
+
         private val sslSocketFactory: SSLSocketFactory by lazy {
-            SSLContext.getInstance("TLS").apply { init(null, null, null) }.socketFactory
+            sharedSslContext.socketFactory
         }
 
         private val closeReasons = mapOf(
