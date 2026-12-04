@@ -49,7 +49,8 @@ data class ProxyLiveMetrics(
     val activeRoutes: List<String> = emptyList(),
     val activePort: Int = 1443,
     val routeFailures: Long = 0L,
-    val autoTuneSummary: String? = null
+    val autoTuneSummary: String? = null,
+    val activeRouteMode: String? = null
 )
 
 class ProxyService : Service() {
@@ -276,7 +277,8 @@ class ProxyService : Service() {
                     activeRoutes = st.recentRoutes(),
                     activePort = server.config.port,
                     routeFailures = st.routeFailures.get(),
-                    autoTuneSummary = server.currentAutoTuneSummary()
+                    autoTuneSummary = server.currentAutoTuneSummary(),
+                    activeRouteMode = server.currentRouteModeBadge()
                 )
                 if (_liveMetrics.value != next) {
                     _liveMetrics.value = next

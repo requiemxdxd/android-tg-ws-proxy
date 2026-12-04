@@ -32,6 +32,14 @@ class RouteAutoTuner(
         private const val PROBE_TIMEOUT_MS = 2_600L
         private const val MIN_PROBE_INTERVAL_MS = 18_000L
         private const val MAX_DOMAINS_TO_BENCH = 3
+
+        @Volatile
+        var latestRankedDomains: List<String> = emptyList()
+            private set
+
+        @Volatile
+        var latestActiveSplitMode: TlsSplitMode? = null
+            private set
     }
 
     private data class CfProbeHit(
@@ -43,6 +51,10 @@ class RouteAutoTuner(
     @Volatile
     var activeTlsSplitMode: TlsSplitMode =
         if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
+        private set
+
+    @Volatile
+    var activeModeBadge: String? = null
         private set
 
     @Volatile
@@ -62,7 +74,10 @@ class RouteAutoTuner(
         running.set(false)
         lastProbeFinishedMs.set(0L)
         activeTlsSplitMode = if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
+        activeModeBadge = null
         summary = null
+        latestRankedDomains = emptyList()
+        latestActiveSplitMode = null
     }
 
     /**
@@ -106,17 +121,21 @@ class RouteAutoTuner(
         val isAuto = config.tlsSplitMode == TlsSplitMode.AUTO
         val manualSplit = if (config.tlsSplitMode.isSplitting) config.tlsSplitMode else TlsSplitMode.OFF
 
-        // 1. Parallel lightweight probes (~10 KB total, <= 2.6s wall clock)
+        // 1. Parallel lightweight probes (~15 KB total, <= 2.6s wall clock)
         val cfTlsDeferreds = if (!config.disableSecure) {
             if (isAuto) {
-                // Probe plain TLS across 3 domains + split strategies on primary domain in parallel
+                // Probe plain TLS & TLS_RECORD across all 3 domains + SNI/2B on primaryDomain in parallel
+                // so a single broken domain never hides a working TLS Split bypass.
                 val plainTasks = benchDomains.map { domain ->
                     async(Dispatchers.IO) { probeCfWs(domain, secure = true, mode = TlsSplitMode.OFF) }
                 }
-                val splitTasks = listOf(TlsSplitMode.TLS_RECORD, TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { mode ->
+                val recTasks = benchDomains.map { domain ->
+                    async(Dispatchers.IO) { probeCfWs(domain, secure = true, mode = TlsSplitMode.TLS_RECORD) }
+                }
+                val otherSplitTasks = listOf(TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { mode ->
                     async(Dispatchers.IO) { probeCfWs(primaryDomain, secure = true, mode = mode) }
                 }
-                plainTasks + splitTasks
+                plainTasks + recTasks + otherSplitTasks
             } else {
                 benchDomains.map { domain ->
                     async(Dispatchers.IO) { probeCfWs(domain, secure = true, mode = manualSplit) }
@@ -126,14 +145,25 @@ class RouteAutoTuner(
             emptyList()
         }
 
-        val cfHttp80Deferreds = benchDomains.take(2).map { domain ->
+        val cfHttp80Deferreds = benchDomains.map { domain ->
             async(Dispatchers.IO) { probeCfWs(domain, secure = false, mode = TlsSplitMode.OFF) }
         }
         val tcpDeferred = async(Dispatchers.IO) { probeDirectTcp() }
 
-        val tlsHits = cfTlsDeferreds.awaitAll().filterNotNull()
+        var tlsHits = cfTlsDeferreds.awaitAll().filterNotNull()
         val http80Hits = cfHttp80Deferreds.awaitAll().filterNotNull()
         val tcpRtt = tcpDeferred.await()
+
+        // If TLS on primaryDomain failed while another domain responded cleanly on HTTP 80,
+        // verify SNI & 2B split on that proven live domain once before falling back to port 80.
+        if (isAuto && !config.disableSecure && tlsHits.isEmpty() && http80Hits.isNotEmpty()) {
+            val liveDomain = http80Hits.sortedBy { it.rttMs }.first().domain
+            if (liveDomain != primaryDomain) {
+                tlsHits = listOf(TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { mode ->
+                    async(Dispatchers.IO) { probeCfWs(liveDomain, secure = true, mode = mode) }
+                }.awaitAll().filterNotNull()
+            }
+        }
 
         // 2. Choose fastest clean strategy without user intervention
         if (tlsHits.isNotEmpty()) {
@@ -145,8 +175,6 @@ class RouteAutoTuner(
                 val splitHits = tlsHits.filter { it.mode.isSplitting }.sortedWith(
                     compareBy<CfProbeHit> { it.rttMs }.thenBy { modePriority(it.mode) }
                 )
-                // Prefer Plain TLS when it works cleanly (zero loopback relay overhead),
-                // unless Plain TLS failed completely or is dramatically slower (> 400ms worse than split).
                 val bestPlain = plainHits.firstOrNull()
                 val bestSplit = splitHits.firstOrNull()
                 if (bestPlain != null && (bestSplit == null || bestPlain.rttMs <= bestSplit.rttMs + 400L)) {
@@ -172,14 +200,21 @@ class RouteAutoTuner(
                 .sortedBy { it.value }
                 .map { it.key }
             balancer.applyRankedDomains(ranked)
+            latestRankedDomains = ranked
 
             activeTlsSplitMode = chosenMode
+            latestActiveSplitMode = chosenMode
             onTlsSplitResolved(chosenMode)
             CfWebSocket.recordCfSuccess()
             CfWebSocket.preferTlsNow()
             onCfPreferred()
 
             val modeLabel = if (chosenMode.isSplitting) "CF 443·${chosenMode.shortLabel}" else "CF 443"
+            activeModeBadge = when {
+                chosenMode.isSplitting -> "CF·${chosenMode.shortLabel}"
+                config.cfProxyH2Media -> "CF + H2"
+                else -> "CF WS"
+            }
             summary = "$modeLabel · ${winningHit.rttMs} ms"
             ProxyLogger.info(
                 "Автоподбор ($reason): $modeLabel (${winningHit.rttMs} ms, домен ${ProxyLogger.censorDomains(winningHit.domain)})",
@@ -191,12 +226,16 @@ class RouteAutoTuner(
 
         if (http80Hits.isNotEmpty()) {
             val sorted80 = http80Hits.sortedBy { it.rttMs }
-            balancer.applyRankedDomains(sorted80.map { it.domain })
+            val ranked80 = sorted80.map { it.domain }
+            balancer.applyRankedDomains(ranked80)
+            latestRankedDomains = ranked80
+            latestActiveSplitMode = TlsSplitMode.OFF
             CfWebSocket.recordCfSuccess()
             CfWebSocket.preferPort80Now()
             onCfPreferred()
 
             val best = sorted80.first()
+            activeModeBadge = "CF 80"
             summary = "CF 80 · ${best.rttMs} ms"
             ProxyLogger.info(
                 "Автоподбор ($reason): CF WS 80 (${best.rttMs} ms — порт 443 недоступен)",
@@ -208,6 +247,7 @@ class RouteAutoTuner(
 
         if (tcpRtt != null) {
             CfWebSocket.activateGlobalCooldown(60_000L)
+            activeModeBadge = "TCP 443"
             summary = "TCP 443 · $tcpRtt ms"
             ProxyLogger.info(
                 "Автоподбор ($reason): прямой TCP 443 ($tcpRtt ms — Cloudflare недоступен)",
@@ -217,6 +257,7 @@ class RouteAutoTuner(
             return@coroutineScope
         }
 
+        activeModeBadge = null
         summary = null
         ProxyLogger.debug("Автоподбор ($reason): ни один экспресс-маршрут не ответил", routeBadge = "CF WS")
     }

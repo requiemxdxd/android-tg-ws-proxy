@@ -754,6 +754,10 @@ class CfWsPool(
             refillAfterMs.clear()
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        if (!CfWebSocket.isCfInGlobalCooldown()) {
+            warmDc(2)
+            warmDc(4)
+        }
     }
 
     suspend fun close() {

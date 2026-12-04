@@ -46,7 +46,8 @@ enum class TlsSplitMode(val prefValue: String, val shortLabel: String) {
  * both `RawWebSocket` and `OkHttp` (`CfH2Pool`).
  */
 object TlsSplitRelay {
-    private const val SPLIT_PAUSE_MS = 4L
+    // 15ms once per ClientHello prevents Android LTE/Wi-Fi TX coalescing without hurting UX
+    private const val SPLIT_PAUSE_MS = 15L
     private const val COPY_BUF_SIZE = 32 * 1024
 
     private val threadCounter = AtomicInteger(1)

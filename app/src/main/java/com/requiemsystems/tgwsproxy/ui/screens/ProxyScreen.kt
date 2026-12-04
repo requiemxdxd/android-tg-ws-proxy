@@ -199,12 +199,23 @@ fun ProxyScreen(
         }
     }
 
-    val modeTag = when {
-        settings.cfproxyEnabled && settings.disableSecure -> "CF 80"
-        settings.cfproxyEnabled && resolvedSplitMode.isSplitting -> "CF·${resolvedSplitMode.shortLabel}"
-        settings.cfproxyEnabled && settings.cfH2MediaEnabled -> "CF + H2"
-        settings.cfproxyEnabled -> "CF WS"
-        else -> stringResource(R.string.direct_mode)
+    val activeRouteModeFlow = remember {
+        ProxyService.liveMetrics
+            .map { it.activeRouteMode }
+            .distinctUntilChanged()
+    }
+    val liveRouteMode by activeRouteModeFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    val modeTag = if (isRunning && !liveRouteMode.isNullOrBlank()) {
+        liveRouteMode!!
+    } else {
+        when {
+            settings.cfproxyEnabled && settings.disableSecure -> "CF 80"
+            settings.cfproxyEnabled && resolvedSplitMode.isSplitting -> "CF·${resolvedSplitMode.shortLabel}"
+            settings.cfproxyEnabled && settings.cfH2MediaEnabled -> "CF + H2"
+            settings.cfproxyEnabled -> "CF WS"
+            else -> stringResource(R.string.direct_mode)
+        }
     }
 
     var hintDismissed by remember { mutableStateOf(false) }
@@ -866,15 +877,25 @@ private fun RouteDiagnosticsSheetContent(
                         tint = if (bestWorking != null) okColor else errColor,
                         modifier = Modifier.size(18.dp)
                     )
-                    Text(
-                        text = if (bestWorking != null) {
-                            "Рабочий маршрут: ${bestWorking.routeBadge} · ${bestWorking.latencyMs} ms"
-                        } else {
-                            "Ни один из проверенных маршрутов не ответил"
-                        },
-                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        color = if (bestWorking != null) cs.onPrimaryContainer else cs.onSurface
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (bestWorking != null) {
+                                "Рабочий маршрут: ${bestWorking.routeBadge} · ${bestWorking.latencyMs} ms"
+                            } else {
+                                "Ни один из проверенных маршрутов не ответил"
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            color = if (bestWorking != null) cs.onPrimaryContainer else cs.onSurface
+                        )
+                        val failedCount = remember(results) { results.count { !it.ok } }
+                        if (bestWorking != null && failedCount > 0) {
+                            Text(
+                                text = "Недоступные порты/IP ограничены провайдером — трафик автоматически идёт через ${bestWorking.routeBadge}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onPrimaryContainer.copy(alpha = 0.82f)
+                            )
+                        }
+                    }
                 }
             }
 

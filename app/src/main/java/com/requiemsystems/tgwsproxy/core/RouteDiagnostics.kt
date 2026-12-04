@@ -54,24 +54,26 @@ object RouteDiagnostics {
     suspend fun runAll(
         customCfDomains: List<String> = emptyList(),
         disableSecure: Boolean = false,
-        tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
+        tlsSplitMode: TlsSplitMode = TlsSplitMode.AUTO
     ): List<RouteProbeResult> = coroutineScope {
+        val ranked = RouteAutoTuner.latestRankedDomains
         val domainPool = if (customCfDomains.isNotEmpty()) {
-            customCfDomains.take(3)
+            customCfDomains.take(4)
         } else {
-            ProxyConstants.CFPROXY_DEFAULT_DOMAINS.shuffled().take(3)
+            (ranked + ProxyConstants.CFPROXY_DEFAULT_DOMAINS.shuffled())
+                .distinct()
+                .take(4)
         }
-        val effectiveSplit = if (tlsSplitMode.isSplitting) tlsSplitMode else TlsSplitMode.OFF
 
         val tasks = mutableListOf(
             async(Dispatchers.IO) { probeDirectWs(fronted = false) },
             async(Dispatchers.IO) { probeDirectWs(fronted = true) },
-            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, tlsSplitMode = TlsSplitMode.OFF) },
+            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, requestedSplitMode = TlsSplitMode.OFF) },
             async(Dispatchers.IO) { probeDirectTcp() }
         )
         if (!disableSecure) {
-            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, tlsSplitMode = effectiveSplit) })
-            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, tlsSplitMode = effectiveSplit) })
+            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, requestedSplitMode = tlsSplitMode) })
+            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, requestedSplitMode = tlsSplitMode) })
         }
         tasks.awaitAll()
     }
@@ -79,6 +81,10 @@ object RouteDiagnostics {
     private fun friendlyError(e: Throwable): String {
         val msg = e.message.orEmpty()
         return when {
+            e is TcpConnectTimeoutException ->
+                "TCP-таймаут (IP или порт заблокирован провайдером)"
+            e is TlsHandshakeTimeoutException ->
+                "Таймаут TLS (DPI/блок 443; работает CF 80 или Split)"
             e is SocketTimeoutException || msg.contains("timed out", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) ->
                 "Таймаут (порт или IP ограничен провайдером)"
             e is UnknownHostException ->
@@ -129,82 +135,138 @@ object RouteDiagnostics {
                 RouteProbeResult("direct_tcp", "TCP", "$ip:443", true, rtt, "TCP 443 OK")
             }
         } catch (e: Exception) {
-            RouteProbeResult("direct_tcp", "TCP", "$ip:443", false, null, friendlyError(e))
+            RouteProbeResult(
+                "direct_tcp",
+                "TCP",
+                "$ip:443",
+                false,
+                null,
+                if (e is SocketTimeoutException) "TCP-таймаут (IP или порт заблокирован провайдером)" else friendlyError(e)
+            )
         }
     }
 
-    private suspend fun probeCfH2(domains: List<String>, tlsSplitMode: TlsSplitMode): RouteProbeResult = withContext(Dispatchers.IO) {
-        val client = clientFor(tlsSplitMode)
-        var lastError = "Недоступно"
-        var lastHost = ProxyLogger.censorDomains("kws2.${domains.firstOrNull().orEmpty()}")
-        for (cfDomain in domains) {
-            val host = "kws2.$cfDomain"
-            lastHost = ProxyLogger.censorDomains(host)
-            val started = System.nanoTime()
-            try {
-                val req = Request.Builder().url("https://$host/api").head().build()
-                client.newCall(req).execute().use { resp ->
-                    val rtt = (System.nanoTime() - started) / 1_000_000L
-                    val isH2 = resp.protocol == Protocol.HTTP_2
-                    val ok = isH2 && (resp.code in 200..299 || resp.code == 405 || resp.code == 501)
-                    if (ok) {
-                        val suffix = if (tlsSplitMode.isSplitting) " + ${tlsSplitMode.shortLabel}" else ""
-                        return@withContext RouteProbeResult(
-                            id = "cf_h2",
-                            routeBadge = "CF H2",
-                            target = "$lastHost:443",
-                            ok = true,
-                            latencyMs = rtt,
-                            detail = "HTTP/2 OK (${resp.code})$suffix"
-                        )
+    private suspend fun probeCfH2Once(domains: List<String>, mode: TlsSplitMode): RouteProbeResult =
+        coroutineScope {
+            val client = clientFor(mode)
+            val attempts = domains.map { cfDomain ->
+                async(Dispatchers.IO) {
+                    val host = "kws2.$cfDomain"
+                    val censored = ProxyLogger.censorDomains(host)
+                    val started = System.nanoTime()
+                    try {
+                        val req = Request.Builder().url("https://$host/api").head().build()
+                        client.newCall(req).execute().use { resp ->
+                            val rtt = (System.nanoTime() - started) / 1_000_000L
+                            val isH2 = resp.protocol == Protocol.HTTP_2
+                            val ok = isH2 && (resp.code in 200..299 || resp.code == 405 || resp.code == 501)
+                            if (ok) {
+                                val suffix = if (mode.isSplitting) " + ${mode.shortLabel}" else ""
+                                RouteProbeResult(
+                                    id = "cf_h2",
+                                    routeBadge = "CF H2",
+                                    target = "$censored:443",
+                                    ok = true,
+                                    latencyMs = rtt,
+                                    detail = "HTTP/2 OK (${resp.code})$suffix"
+                                )
+                            } else {
+                                RouteProbeResult("cf_h2", "CF H2", "$censored:443", false, null, "${resp.protocol} HTTP ${resp.code}")
+                            }
+                        }
+                    } catch (e: Exception) {
+                        RouteProbeResult("cf_h2", "CF H2", "$censored:443", false, null, friendlyError(e))
                     }
-                    lastError = "${resp.protocol} HTTP ${resp.code}"
                 }
-            } catch (e: Exception) {
-                lastError = friendlyError(e)
-            }
+            }.awaitAll()
+            attempts.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
+                ?: attempts.firstOrNull()
+                ?: RouteProbeResult("cf_h2", "CF H2", "cf:443", false, null, "Недоступно")
         }
-        RouteProbeResult("cf_h2", "CF H2", "$lastHost:443", false, null, lastError)
+
+    private suspend fun probeCfH2(domains: List<String>, requestedSplitMode: TlsSplitMode): RouteProbeResult {
+        val preferredMode = when {
+            requestedSplitMode.isSplitting -> requestedSplitMode
+            requestedSplitMode == TlsSplitMode.AUTO ->
+                RouteAutoTuner.latestActiveSplitMode?.takeIf { it.isSplitting } ?: TlsSplitMode.OFF
+            else -> TlsSplitMode.OFF
+        }
+        val first = probeCfH2Once(domains, preferredMode)
+        if (first.ok || requestedSplitMode != TlsSplitMode.AUTO || preferredMode.isSplitting) {
+            return first
+        }
+        // In AUTO mode, also check if TLS_RECORD bypasses DPI on 443
+        val splitTry = probeCfH2Once(domains.take(2), TlsSplitMode.TLS_RECORD)
+        return if (splitTry.ok) splitTry else first
+    }
+
+    private suspend fun probeCfWsOnce(
+        domains: List<String>,
+        secure: Boolean,
+        mode: TlsSplitMode
+    ): RouteProbeResult = coroutineScope {
+        val port = if (secure) 443 else 80
+        val id = if (secure) "cf_ws_tls" else "cf_ws_http"
+        val badge = if (secure) "CF WS 443" else "CF WS 80"
+        val attempts = domains.map { cfDomain ->
+            async(Dispatchers.IO) {
+                val host = "kws2.$cfDomain"
+                val censored = ProxyLogger.censorDomains(host)
+                val started = System.nanoTime()
+                try {
+                    val ws = RawWebSocket.connect(
+                        host = host,
+                        domain = host,
+                        timeoutMs = 3_500L,
+                        path = ProxyConstants.WS_PATH,
+                        secure = secure,
+                        tlsSplitMode = if (secure) mode else TlsSplitMode.OFF
+                    )
+                    val rtt = (System.nanoTime() - started) / 1_000_000L
+                    ws.closeNow()
+                    val splitTag = if (secure && mode.isSplitting) " + ${mode.shortLabel}" else ""
+                    RouteProbeResult(
+                        id = id,
+                        routeBadge = badge,
+                        target = "$censored:$port",
+                        ok = true,
+                        latencyMs = rtt,
+                        detail = if (secure) "WSS 101 OK (TLS 443$splitTag)" else "WS 101 OK (HTTP 80)"
+                    )
+                } catch (e: Exception) {
+                    RouteProbeResult(id, badge, "$censored:$port", false, null, friendlyError(e))
+                }
+            }
+        }.awaitAll()
+        attempts.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
+            ?: attempts.firstOrNull()
+            ?: RouteProbeResult(id, badge, "cf:$port", false, null, "Недоступно")
     }
 
     private suspend fun probeCfWs(
         domains: List<String>,
         secure: Boolean,
-        tlsSplitMode: TlsSplitMode
-    ): RouteProbeResult = withContext(Dispatchers.IO) {
-        val port = if (secure) 443 else 80
-        val id = if (secure) "cf_ws_tls" else "cf_ws_http"
-        val badge = if (secure) "CF WS 443" else "CF WS 80"
-        var lastError = "Недоступно"
-        var lastHost = ProxyLogger.censorDomains("kws2.${domains.firstOrNull().orEmpty()}")
-        for (cfDomain in domains) {
-            val host = "kws2.$cfDomain"
-            lastHost = ProxyLogger.censorDomains(host)
-            val started = System.nanoTime()
-            try {
-                val ws = RawWebSocket.connect(
-                    host = host,
-                    domain = host,
-                    timeoutMs = 3_500L,
-                    path = ProxyConstants.WS_PATH,
-                    secure = secure,
-                    tlsSplitMode = if (secure) tlsSplitMode else TlsSplitMode.OFF
-                )
-                val rtt = (System.nanoTime() - started) / 1_000_000L
-                ws.closeNow()
-                val splitTag = if (secure && tlsSplitMode.isSplitting) " + ${tlsSplitMode.shortLabel}" else ""
-                return@withContext RouteProbeResult(
-                    id = id,
-                    routeBadge = badge,
-                    target = "$lastHost:$port",
-                    ok = true,
-                    latencyMs = rtt,
-                    detail = if (secure) "WSS 101 OK (TLS 443$splitTag)" else "WS 101 OK (HTTP 80)"
-                )
-            } catch (e: Exception) {
-                lastError = friendlyError(e)
-            }
+        requestedSplitMode: TlsSplitMode
+    ): RouteProbeResult = coroutineScope {
+        if (!secure) {
+            return@coroutineScope probeCfWsOnce(domains, secure = false, mode = TlsSplitMode.OFF)
         }
-        RouteProbeResult(id, badge, "$lastHost:$port", false, null, lastError)
+        val preferredMode = when {
+            requestedSplitMode.isSplitting -> requestedSplitMode
+            requestedSplitMode == TlsSplitMode.AUTO ->
+                RouteAutoTuner.latestActiveSplitMode?.takeIf { it.isSplitting } ?: TlsSplitMode.OFF
+            else -> TlsSplitMode.OFF
+        }
+        val first = probeCfWsOnce(domains, secure = true, mode = preferredMode)
+        if (first.ok || requestedSplitMode != TlsSplitMode.AUTO) {
+            return@coroutineScope first
+        }
+        // In AUTO mode, test TLS Split strategies in parallel if plain TLS 443 failed
+        val splitCandidates = listOf(TlsSplitMode.TLS_RECORD, TlsSplitMode.SNI, TlsSplitMode.HEADER_2B)
+            .filter { it != preferredMode }
+        val splitHits = splitCandidates.map { m ->
+            async(Dispatchers.IO) { probeCfWsOnce(domains.take(2), secure = true, mode = m) }
+        }.awaitAll()
+        splitHits.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE } ?: first
     }
 }

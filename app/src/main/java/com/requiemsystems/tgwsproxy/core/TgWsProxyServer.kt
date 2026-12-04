@@ -94,6 +94,8 @@ class TgWsProxyServer(val config: ProxyConfig) {
 
     fun currentAutoTuneSummary(): String? = autoTuner?.summary
 
+    fun currentRouteModeBadge(): String? = autoTuner?.activeModeBadge
+
     private fun currentEffectiveTlsSplit(): TlsSplitMode {
         return if (config.tlsSplitMode == TlsSplitMode.AUTO) {
             autoTuner?.activeTlsSplitMode ?: TlsSplitMode.OFF
@@ -194,6 +196,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
             },
             onCfPreferred = {
                 cwsp?.warmDc(2)
+                cwsp?.warmDc(4)
             }
         )
         wsPool = wp

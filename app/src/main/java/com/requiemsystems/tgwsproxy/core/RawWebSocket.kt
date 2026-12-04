@@ -15,6 +15,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
@@ -27,6 +28,9 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.experimental.xor
+
+class TcpConnectTimeoutException(message: String) : SocketTimeoutException(message)
+class TlsHandshakeTimeoutException(message: String) : SocketTimeoutException(message)
 
 class WsHandshakeError(
     val statusCode: Int,
@@ -249,7 +253,11 @@ class RawWebSocket private constructor(
                 }
                 activeSocket = raw
                 configureSocket(raw, bufferSize, connectTimeoutMs)
-                raw.connect(InetSocketAddress(resolvedIp, port), connectTimeoutMs)
+                try {
+                    raw.connect(InetSocketAddress(resolvedIp, port), connectTimeoutMs)
+                } catch (e: SocketTimeoutException) {
+                    throw TcpConnectTimeoutException(e.message ?: "TCP connect timed out")
+                }
 
                 val transportSocket: Socket = if (secure) {
                     val ssl = sslSocketFactory.createSocket(raw, effectiveSni, port, true) as SSLSocket
@@ -263,7 +271,11 @@ class RawWebSocket private constructor(
                     ssl.sslParameters = params
                     val remBeforeTls = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(500L).toInt()
                     ssl.soTimeout = remBeforeTls
-                    ssl.startHandshake()
+                    try {
+                        ssl.startHandshake()
+                    } catch (e: SocketTimeoutException) {
+                        throw TlsHandshakeTimeoutException(e.message ?: "TLS handshake timed out")
+                    }
 
                     if (checkHostname && !ProxyConstants.isValidIpv4(domain)) {
                         val verified = HttpsURLConnection.getDefaultHostnameVerifier().verify(domain, ssl.session)
