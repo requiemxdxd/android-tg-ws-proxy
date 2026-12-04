@@ -26,7 +26,8 @@ class RouteAutoTuner(
     private val config: ProxyConfig,
     private val balancer: CfBalancer,
     private val onTlsSplitResolved: (TlsSplitMode) -> Unit,
-    private val onCfPreferred: () -> Unit
+    private val onCfPreferred: () -> Unit,
+    private val onTcpPreferred: () -> Unit = {}
 ) {
     companion object {
         private const val PROBE_TIMEOUT_MS = 2_600L
@@ -247,6 +248,7 @@ class RouteAutoTuner(
 
         if (tcpRtt != null) {
             CfWebSocket.activateGlobalCooldown(60_000L)
+            onTcpPreferred()
             activeModeBadge = "TCP 443"
             summary = "TCP 443 · $tcpRtt ms"
             ProxyLogger.info(

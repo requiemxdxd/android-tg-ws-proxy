@@ -67,6 +67,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
     private var cfWorkerPool: CfWorkerPool? = null
     private var cfWsPool: CfWsPool? = null
     private var cfH2Pool: CfH2Pool? = null
+    private var tcpWarmPool: TcpWarmPool? = null
     private var autoTuner: RouteAutoTuner? = null
 
     @Volatile
@@ -142,6 +143,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
         cfWsPool?.flushIdleOnWakeup()
         wsPool?.flushIdleOnWakeup()
         cfWorkerPool?.flushIdleOnWakeup()
+        tcpWarmPool?.flushIdleOnWakeup()
         autoTuner?.scheduleProbe(reason, force = false)
     }
 
@@ -183,6 +185,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
         } else {
             null
         }
+        val twp = TcpWarmPool(scope, config)
         val tuner = RouteAutoTuner(
             scope = scope,
             config = config,
@@ -195,14 +198,20 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 }
             },
             onCfPreferred = {
-                cwsp?.warmDc(2)
-                cwsp?.warmDc(4)
+                scope.launch { cwsp?.warmup(intArrayOf(2, 4)) }
+                if (CfWebSocket.cfPrefersTls()) {
+                    h2p?.warmup(scope, intArrayOf(2, 4))
+                }
+            },
+            onTcpPreferred = {
+                scope.launch { twp.warmupDcs(intArrayOf(2, 4)) }
             }
         )
         wsPool = wp
         cfWorkerPool = cwp
         cfWsPool = cwsp
         cfH2Pool = h2p
+        tcpWarmPool = twp
         autoTuner = tuner
 
         domainManager.start(scope, config.cfProxyUserDomains)
@@ -274,6 +283,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
         tcpRetryAfterMs.clear()
         cfH2Pool?.onNetworkChanged()
         cfWsPool?.reset()
+        tcpWarmPool?.close()
         wsPool?.resetAndWarmup()
         cfWorkerPool?.resetAndWarmup()
         autoTuner?.scheduleProbe("network", force = true)
@@ -301,10 +311,12 @@ class TgWsProxyServer(val config: ProxyConfig) {
         cfWorkerPool?.close()
         cfWsPool?.close()
         cfH2Pool?.close()
+        tcpWarmPool?.close()
         wsPool = null
         cfWorkerPool = null
         cfWsPool = null
         cfH2Pool = null
+        tcpWarmPool = null
 
         scope.cancel()
         ProxyLogger.info("Прокси остановлен", essential = true)
@@ -759,6 +771,10 @@ class TgWsProxyServer(val config: ProxyConfig) {
         label: String,
         dcBadge: String
     ): Socket? = withContext(Dispatchers.IO) {
+        val warm = tcpWarmPool?.get(dst, port)
+        if (warm != null) {
+            return@withContext warm
+        }
         val key = dst to port
         val now = monoMs()
         if (key in tcpConnecting || now < (tcpRetryAfterMs[key] ?: 0L)) {
@@ -775,6 +791,7 @@ class TgWsProxyServer(val config: ProxyConfig) {
                 sock.soTimeout = 0
                 tcpFailures.remove(key)
                 tcpRetryAfterMs.remove(key)
+                tcpWarmPool?.warmEndpoint(dst, port)
                 sock
             } catch (e: Exception) {
                 runCatching { sock.close() }
@@ -953,6 +970,10 @@ class TgWsProxyServer(val config: ProxyConfig) {
         dcBadge: String,
         ctx: CryptoCtx
     ): Boolean = withContext(Dispatchers.IO) {
+        val warm = tcpWarmPool?.get(dst, port)
+        if (warm != null) {
+            return@withContext bridgeConnectedTcp(clientStream, warm, dst, port, relayInit, label, dcBadge, ctx)
+        }
         val key = dst to port
         val now = monoMs()
         if (key in tcpConnecting || now < (tcpRetryAfterMs[key] ?: 0L)) {

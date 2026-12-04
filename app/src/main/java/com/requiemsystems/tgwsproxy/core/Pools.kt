@@ -14,6 +14,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -691,6 +693,7 @@ class CfWsPool(
 ) {
     companion object {
         private const val CF_WS_POOL_MAX_AGE_MS = 40_000L
+        private const val CF_WS_CHECK_INTERVAL_MS = 5_000L
         private const val CF_WS_PER_DC_TARGET = 2
         private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
         private const val REFILL_BACKOFF_MAX_MS = 45_000L
@@ -701,8 +704,14 @@ class CfWsPool(
     private val mutex = Mutex()
     private val idle = HashMap<Int, ArrayDeque<Entry>>()
     private val refilling = HashMap<Int, Job>()
+    private val rotating = HashMap<Int, Job>()
     private val refillFailures = HashMap<Int, Int>()
     private val refillAfterMs = HashMap<Int, Long>()
+
+    private fun targetForDc(dc: Int): Int {
+        val cap = if (dc == 2 || dc == 4) CF_WS_PER_DC_TARGET else 1
+        return min(config.poolSize, cap)
+    }
 
     suspend fun get(dc: Int): Pair<RawWebSocket, String>? {
         if (!config.fallbackCfProxy || config.poolSize <= 0) return null
@@ -739,6 +748,18 @@ class CfWsPool(
         }
     }
 
+    suspend fun warmup(dcs: IntArray = intArrayOf(2, 4)) {
+        if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
+        if (CfWebSocket.isCfInGlobalCooldown()) return
+        mutex.withLock {
+            for (dc in dcs) {
+                scheduleRefillLocked(dc)
+            }
+        }
+        val portLabel = if (!config.disableSecure && CfWebSocket.cfPrefersTls()) "443" else "80"
+        ProxyLogger.debug("CF WS pool warmup started (port $portLabel) for DC ${dcs.joinToString(",")}", routeBadge = "CF WS")
+    }
+
     suspend fun reset() {
         close()
     }
@@ -755,8 +776,7 @@ class CfWsPool(
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
         if (!CfWebSocket.isCfInGlobalCooldown()) {
-            warmDc(2)
-            warmDc(4)
+            warmup(intArrayOf(2, 4))
         }
     }
 
@@ -764,12 +784,13 @@ class CfWsPool(
         val jobs: List<Job>
         val sockets = ArrayList<RawWebSocket>()
         mutex.withLock {
-            jobs = refilling.values.toList()
+            jobs = refilling.values + rotating.values
             for (b in idle.values) {
                 for (e in b) sockets.add(e.ws)
             }
             idle.clear()
             refilling.clear()
+            rotating.clear()
             refillFailures.clear()
             refillAfterMs.clear()
         }
@@ -780,14 +801,67 @@ class CfWsPool(
     private fun scheduleRefillLocked(dc: Int) {
         if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
         if (CfWebSocket.isCfInGlobalCooldown()) return
+        scheduleRotationLocked(dc)
         val now = monotonicMs()
-        val target = min(config.poolSize, CF_WS_PER_DC_TARGET)
+        val target = targetForDc(dc)
         val currentSize = idle[dc]?.size ?: 0
         if (currentSize >= target) return
         if (refilling[dc]?.isActive == true || now < (refillAfterMs[dc] ?: 0L)) return
 
         refilling[dc] = scope.launch(Dispatchers.IO) {
             runRefill(dc, target)
+        }
+    }
+
+    private fun scheduleRotationLocked(dc: Int) {
+        if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
+        if (rotating[dc]?.isActive == true) return
+        rotating[dc] = scope.launch(Dispatchers.IO) {
+            runRotate(dc)
+        }
+    }
+
+    private suspend fun runRotate(dc: Int) {
+        val currentJob = kotlin.coroutines.coroutineContext[Job]
+        try {
+            while (scope.isActive && config.fallbackCfProxy && config.poolSize > 0) {
+                val expired = ArrayList<RawWebSocket>()
+                var sleepMs: Long
+                mutex.withLock {
+                    val bucket = idle.getOrPut(dc) { ArrayDeque() }
+                    val now = monotonicMs()
+                    val kept = ArrayDeque<Entry>(bucket.size)
+                    while (bucket.isNotEmpty()) {
+                        val e = bucket.removeFirst()
+                        if ((now - e.createdMs) >= CF_WS_POOL_MAX_AGE_MS || e.ws.isClosed) {
+                            expired.add(e.ws)
+                        } else {
+                            kept.addLast(e)
+                        }
+                    }
+                    idle[dc] = kept
+                    if (kept.size < targetForDc(dc)) {
+                        scheduleRefillLocked(dc)
+                    }
+                    var wakeAt = now + CF_WS_CHECK_INTERVAL_MS
+                    if (kept.isNotEmpty()) {
+                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + CF_WS_POOL_MAX_AGE_MS })
+                    }
+                    val retryAt = refillAfterMs[dc] ?: 0L
+                    if (refilling[dc]?.isActive != true && retryAt > now) {
+                        wakeAt = minOf(wakeAt, retryAt)
+                    }
+                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(250L)
+                }
+                expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                delay(sleepMs)
+            }
+        } finally {
+            mutex.withLock {
+                if (rotating[dc] === currentJob) {
+                    rotating.remove(dc)
+                }
+            }
         }
     }
 
@@ -856,6 +930,226 @@ class CfWsPool(
             mutex.withLock {
                 if (refilling[dc] === currentJob) {
                     refilling.remove(dc)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Adaptive direct TCP 443 warm pool: activated only on networks where direct TCP to Telegram DCs
+ * is reachable (e.g. when Cloudflare is blocked), keeping 1 fresh TCP socket per active DC
+ * with background rotation so fallback connections start in ~0 ms.
+ */
+class TcpWarmPool(
+    private val scope: CoroutineScope,
+    private val config: ProxyConfig
+) {
+    companion object {
+        private const val TCP_POOL_MAX_AGE_MS = 35_000L
+        private const val TCP_CHECK_INTERVAL_MS = 5_000L
+        private const val REFILL_BACKOFF_INITIAL_MS = 3_000L
+        private const val REFILL_BACKOFF_MAX_MS = 45_000L
+    }
+
+    private data class Entry(val socket: Socket, val createdMs: Long)
+
+    private val mutex = Mutex()
+    private val idle = HashMap<Pair<String, Int>, ArrayDeque<Entry>>()
+    private val refilling = HashMap<Pair<String, Int>, Job>()
+    private val rotating = HashMap<Pair<String, Int>, Job>()
+    private val refillFailures = HashMap<Pair<String, Int>, Int>()
+    private val refillAfterMs = HashMap<Pair<String, Int>, Long>()
+
+    suspend fun get(dst: String, port: Int): Socket? {
+        if (config.poolSize <= 0) return null
+        val key = dst to port
+        val now = monotonicMs()
+        var hit: Socket? = null
+        val stale = ArrayList<Socket>()
+
+        mutex.withLock {
+            val bucket = idle.getOrPut(key) { ArrayDeque() }
+            while (bucket.isNotEmpty()) {
+                val e = bucket.removeFirst()
+                if ((now - e.createdMs) >= TCP_POOL_MAX_AGE_MS ||
+                    e.socket.isClosed || !e.socket.isConnected || e.socket.isInputShutdown || e.socket.isOutputShutdown
+                ) {
+                    stale.add(e.socket)
+                    continue
+                }
+                hit = e.socket
+                break
+            }
+            if (hit != null) {
+                scheduleRefillLocked(key)
+            }
+        }
+
+        stale.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+        return hit
+    }
+
+    fun warmEndpoint(dst: String, port: Int) {
+        if (config.poolSize <= 0 || !scope.isActive) return
+        val key = dst to port
+        scope.launch(Dispatchers.IO) {
+            mutex.withLock { scheduleRefillLocked(key) }
+        }
+    }
+
+    suspend fun warmupDcs(dcs: IntArray = intArrayOf(2, 4)) {
+        if (config.poolSize <= 0 || !scope.isActive) return
+        mutex.withLock {
+            for (dc in dcs) {
+                val ip = ProxyConstants.DC_DEFAULT_IPS[dc] ?: continue
+                scheduleRefillLocked(ip to 443)
+            }
+        }
+        ProxyLogger.debug("Direct TCP 443 pool warmup started for DC ${dcs.joinToString(",")}", routeBadge = "TCP")
+    }
+
+    suspend fun flushIdleOnWakeup() {
+        val stale = ArrayList<Socket>()
+        val activeKeys: List<Pair<String, Int>>
+        mutex.withLock {
+            activeKeys = rotating.keys.toList()
+            for (b in idle.values) {
+                for (e in b) stale.add(e.socket)
+                b.clear()
+            }
+            refillFailures.clear()
+            refillAfterMs.clear()
+            for (k in activeKeys) {
+                scheduleRefillLocked(k)
+            }
+        }
+        stale.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+    }
+
+    suspend fun close() {
+        val jobs: List<Job>
+        val sockets = ArrayList<Socket>()
+        mutex.withLock {
+            jobs = refilling.values + rotating.values
+            for (b in idle.values) {
+                for (e in b) sockets.add(e.socket)
+            }
+            idle.clear()
+            refilling.clear()
+            rotating.clear()
+            refillFailures.clear()
+            refillAfterMs.clear()
+        }
+        jobs.forEach { it.cancel() }
+        sockets.forEach { runCatching { it.close() } }
+    }
+
+    private fun scheduleRefillLocked(key: Pair<String, Int>) {
+        if (config.poolSize <= 0 || !scope.isActive) return
+        scheduleRotationLocked(key)
+        val now = monotonicMs()
+        if ((idle[key]?.size ?: 0) >= 1) return
+        if (refilling[key]?.isActive == true || now < (refillAfterMs[key] ?: 0L)) return
+        refilling[key] = scope.launch(Dispatchers.IO) { runRefill(key) }
+    }
+
+    private fun scheduleRotationLocked(key: Pair<String, Int>) {
+        if (config.poolSize <= 0 || !scope.isActive) return
+        if (rotating[key]?.isActive == true) return
+        rotating[key] = scope.launch(Dispatchers.IO) { runRotate(key) }
+    }
+
+    private suspend fun runRefill(key: Pair<String, Int>) {
+        val currentJob = kotlin.coroutines.coroutineContext[Job]
+        try {
+            val (dst, port) = key
+            val sock = Socket()
+            val connected = try {
+                RawWebSocket.configureSocket(sock, config.bufferSize, soTimeoutMs = 4_000)
+                sock.connect(InetSocketAddress(dst, port), 4_000)
+                sock.soTimeout = 0
+                sock
+            } catch (_: Exception) {
+                runCatching { sock.close() }
+                null
+            }
+
+            var discard: Socket? = null
+            mutex.withLock {
+                if (refilling[key] !== currentJob) {
+                    discard = connected
+                    return@withLock
+                }
+                val now = monotonicMs()
+                if (connected != null) {
+                    val bucket = idle.getOrPut(key) { ArrayDeque() }
+                    if (bucket.isEmpty()) {
+                        bucket.addLast(Entry(connected, now))
+                    } else {
+                        discard = connected
+                    }
+                    refillFailures.remove(key)
+                    refillAfterMs.remove(key)
+                } else {
+                    val failures = (refillFailures[key] ?: 0) + 1
+                    refillFailures[key] = failures
+                    val delayMs = min(
+                        (REFILL_BACKOFF_INITIAL_MS * 2.0.pow(min(failures - 1, 5))).toLong(),
+                        REFILL_BACKOFF_MAX_MS
+                    )
+                    refillAfterMs[key] = now + delayMs
+                }
+            }
+            discard?.let { runCatching { it.close() } }
+        } finally {
+            mutex.withLock {
+                if (refilling[key] === currentJob) {
+                    refilling.remove(key)
+                }
+            }
+        }
+    }
+
+    private suspend fun runRotate(key: Pair<String, Int>) {
+        val currentJob = kotlin.coroutines.coroutineContext[Job]
+        try {
+            while (scope.isActive && config.poolSize > 0) {
+                val expired = ArrayList<Socket>()
+                var sleepMs: Long
+                mutex.withLock {
+                    val bucket = idle.getOrPut(key) { ArrayDeque() }
+                    val now = monotonicMs()
+                    val kept = ArrayDeque<Entry>(bucket.size)
+                    while (bucket.isNotEmpty()) {
+                        val e = bucket.removeFirst()
+                        if ((now - e.createdMs) >= TCP_POOL_MAX_AGE_MS || e.socket.isClosed) {
+                            expired.add(e.socket)
+                        } else {
+                            kept.addLast(e)
+                        }
+                    }
+                    idle[key] = kept
+                    if (kept.isEmpty()) {
+                        scheduleRefillLocked(key)
+                    }
+                    var wakeAt = now + TCP_CHECK_INTERVAL_MS
+                    if (kept.isNotEmpty()) {
+                        wakeAt = minOf(wakeAt, kept.minOf { it.createdMs + TCP_POOL_MAX_AGE_MS })
+                    }
+                    val retryAt = refillAfterMs[key] ?: 0L
+                    if (refilling[key]?.isActive != true && retryAt > now) {
+                        wakeAt = minOf(wakeAt, retryAt)
+                    }
+                    sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(250L)
+                }
+                expired.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+                delay(sleepMs)
+            }
+        } finally {
+            mutex.withLock {
+                if (rotating[key] === currentJob) {
+                    rotating.remove(key)
                 }
             }
         }

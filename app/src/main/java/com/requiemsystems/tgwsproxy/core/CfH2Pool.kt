@@ -328,6 +328,45 @@ class CfH2Pool(
         }
     }
 
+    /**
+     * Background preflight warmup of HTTP/2 media lanes (kept alive by OkHttp 20s H2 PING)
+     * so first photo/video uploads and downloads start with 0 ms handshake latency.
+     * Only runs when TLS 443 is preferred on the current network.
+     */
+    fun warmup(scope: CoroutineScope, dcs: IntArray = intArrayOf(2, 4)) {
+        if (closed.get() || !CfWebSocket.cfPrefersTls() || CfWebSocket.isCfInGlobalCooldown()) return
+        for (dc in dcs) {
+            scope.launch(Dispatchers.IO) {
+                warmDcLane(dc)
+            }
+        }
+    }
+
+    private suspend fun warmDcLane(dc: Int) {
+        if (closed.get() || !CfWebSocket.cfPrefersTls() || CfWebSocket.isCfInGlobalCooldown()) return
+        val baseDomain = balancer.getDomainsForDc(dc).firstOrNull() ?: return
+        if (CfWebSocket.cfTlsInCooldown(baseDomain)) return
+        val host = "kws$dc.$baseDomain"
+        val lock = hostLocks.computeIfAbsent(host) { Mutex() }
+        lock.withLock {
+            if (closed.get()) return
+            val existing = lanes[host]
+            if (existing != null && !existing.isClosed) return
+            val cooldownUntil = failedUntilMs[host] ?: 0L
+            if (monoMs() < cooldownUntil) return
+            val candidate = HttpLane(host, nextLaneId.incrementAndGet(), activeClient, stats)
+            try {
+                withTimeout(SETUP_TIMEOUT_MS) {
+                    candidate.preflight()
+                }
+                lanes[host] = candidate
+                ProxyLogger.debug("CF H2 media lane pre-warmed (DC$dc, host=$host)", dcBadge = "DC${dc}m", routeBadge = "CF H2")
+            } catch (_: Throwable) {
+                candidate.close()
+            }
+        }
+    }
+
     suspend fun open(dc: Int, label: String): HttpChannel? {
         if (closed.get()) return null
         if (monoMs() < (setupRetryAfterMs[dc] ?: 0L)) return null
