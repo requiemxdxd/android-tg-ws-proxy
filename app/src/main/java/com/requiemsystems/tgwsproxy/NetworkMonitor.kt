@@ -100,7 +100,7 @@ class NetworkMonitor(
     private fun scheduleNotify() {
         debounceJob?.cancel()
         debounceJob = scope.launch {
-            delay(800L)
+            delay(500L)
             onNetworkSwitched()
         }
     }

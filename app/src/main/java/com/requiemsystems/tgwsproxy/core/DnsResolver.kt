@@ -39,6 +39,17 @@ object DnsResolver : Dns {
         cache.clear()
     }
 
+    /**
+     * Evicts a single cached hostname immediately on connect failure/timeout so the next
+     * attempt re-resolves a fresh Cloudflare Anycast IP instead of waiting for TTL expiry.
+     */
+    fun invalidate(hostname: String) {
+        val clean = hostname.trim().trimEnd('.')
+        if (clean.isNotEmpty() && !ProxyConstants.isValidIpv4(clean)) {
+            cache.remove(clean)
+        }
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         val clean = hostname.trim().trimEnd('.')
         if (clean.isEmpty()) throw UnknownHostException("Empty hostname")

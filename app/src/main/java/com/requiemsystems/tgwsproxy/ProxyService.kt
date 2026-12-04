@@ -105,6 +105,7 @@ class ProxyService : Service() {
         super.onCreate()
         createNotificationChannel()
         networkMonitor = NetworkMonitor(applicationContext, serviceScope) {
+            touchWakeLock()
             proxyServer?.onNetworkChanged()
         }
     }
@@ -259,6 +260,7 @@ class ProxyService : Service() {
             var prevUp = 0L
             var prevDown = 0L
             var prevActive = -1L
+            var prevRouteMode: String? = null
             var prevSampleMs = SystemClock.elapsedRealtime()
             while (isActive && _isRunning.value) {
                 val uiVisible = _liveMetrics.subscriptionCount.value > 0
@@ -290,12 +292,15 @@ class ProxyService : Service() {
                 val up = st.bytesUp.get()
                 val down = st.bytesDown.get()
                 val active = st.connectionsActive.get()
+                val routeMode = server.currentRouteModeBadge()
                 val trafficChanged = (up != prevUp) || (down != prevDown) || (active != prevActive)
+                val routeModeChanged = routeMode != prevRouteMode
                 val speedUp = ((up - prevUp).coerceAtLeast(0L) / elapsedSec).toLong()
                 val speedDown = ((down - prevDown).coerceAtLeast(0L) / elapsedSec).toLong()
                 prevUp = up
                 prevDown = down
                 prevActive = active
+                prevRouteMode = routeMode
 
                 val visibleNow = _liveMetrics.subscriptionCount.value > 0
                 if (visibleNow) {
@@ -313,17 +318,18 @@ class ProxyService : Service() {
                         activePort = server.config.port,
                         routeFailures = st.routeFailures.get(),
                         autoTuneSummary = server.currentAutoTuneSummary(),
-                        activeRouteMode = server.currentRouteModeBadge()
+                        activeRouteMode = routeMode
                     )
                     if (_liveMetrics.value != next) {
                         _liveMetrics.value = next
                     }
                 }
 
-                if (trafficChanged) {
+                if (trafficChanged || routeModeChanged) {
                     val totalStr = ProxyConstants.humanBytes(up + down)
-                    val text = getString(R.string.notification_traffic, totalStr, active.toInt())
-                    updateNotification(text)
+                    val base = getString(R.string.notification_traffic, totalStr, active.toInt())
+                    val text = if (!routeMode.isNullOrBlank()) "$base • $routeMode" else base
+                    updateNotification(text, force = routeModeChanged)
                 }
             }
         }

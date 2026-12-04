@@ -267,7 +267,11 @@ class RawWebSocket private constructor(
                 try {
                     raw.connect(InetSocketAddress(resolvedIp, port), connectTimeoutMs)
                 } catch (e: SocketTimeoutException) {
+                    DnsResolver.invalidate(host)
                     throw TcpConnectTimeoutException(e.message ?: "TCP connect timed out")
+                } catch (e: IOException) {
+                    DnsResolver.invalidate(host)
+                    throw e
                 }
 
                 val transportSocket: Socket = if (secure) {
@@ -285,6 +289,7 @@ class RawWebSocket private constructor(
                     try {
                         ssl.startHandshake()
                     } catch (e: SocketTimeoutException) {
+                        DnsResolver.invalidate(host)
                         throw TlsHandshakeTimeoutException(e.message ?: "TLS handshake timed out")
                     }
 

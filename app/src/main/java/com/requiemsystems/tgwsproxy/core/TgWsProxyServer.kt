@@ -392,6 +392,8 @@ class TgWsProxyServer(
                     continue
                 }
 
+                // Acquire adaptive WakeLock immediately on accept() before coroutine dispatch / TLS / pool warmup
+                onTrafficActivity()
                 activeClientSockets.add(client)
                 scope.launch {
                     try {
