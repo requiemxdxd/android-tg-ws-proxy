@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -14,6 +17,7 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.requiemsystems.tgwsproxy.core.ProxyConfig
 import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
@@ -33,12 +37,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class ProxyLiveMetrics(
@@ -60,13 +61,10 @@ data class ProxyLiveMetrics(
 
 class ProxyService : Service() {
 
-    private var wakeLock: PowerManager.WakeLock? = null
-    private val wakeLockHeld = AtomicBoolean(false)
-    private val wakeLockLastAcquireMs = AtomicLong(0L)
-    private val wakeLockLock = Any()
     private var statsJob: Job? = null
     private var proxyServer: TgWsProxyServer? = null
     private var networkMonitor: NetworkMonitor? = null
+    private var screenReceiverRegistered = false
 
     private var lastNotificationContent: String = ""
     private var lastNotificationAtMs: Long = 0L
@@ -74,6 +72,19 @@ class ProxyService : Service() {
 
     private val lifecycleMutex = Mutex()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    serviceScope.launch { proxyServer?.onScreenOff() }
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    serviceScope.launch { proxyServer?.onScreenOn() }
+                }
+            }
+        }
+    }
 
     companion object {
         const val ACTION_START = "com.requiemsystems.tgwsproxy.START"
@@ -83,12 +94,7 @@ class ProxyService : Service() {
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "tg_ws_proxy_service_channel"
 
-        private const val WAKELOCK_LEASE_MS = 60_000L
-        private const val WAKELOCK_REFRESH_THRESHOLD_MS = 30_000L
-        private const val WAKELOCK_IDLE_RELEASE_MS = 45_000L
         private const val STATS_UI_VISIBLE_MS = 1_000L
-        private const val STATS_BG_ACTIVE_MS = 5_000L
-        private const val STATS_BG_IDLE_MS = 15_000L
         private const val NOTIFICATION_MIN_UPDATE_MS = 4_000L
 
         private val _isRunning = MutableStateFlow(false)
@@ -104,10 +110,39 @@ class ProxyService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerScreenReceiver()
         networkMonitor = NetworkMonitor(applicationContext, serviceScope) {
-            touchWakeLock()
             proxyServer?.onNetworkChanged()
         }
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenReceiverRegistered = false
+    }
+
+    private fun isScreenCurrentlyOn(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isInteractive
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -182,9 +217,17 @@ class ProxyService : Service() {
                 return
             }
 
-            touchWakeLock()
-
-            val server = TgWsProxyServer(config, onTrafficActivity = ::touchWakeLock)
+            val server = TgWsProxyServer(
+                config = config,
+                initialScreenOn = isScreenCurrentlyOn(),
+                onRouteModeChanged = { mode ->
+                    if (_isRunning.value) {
+                        val base = getString(R.string.notification_running)
+                        val text = if (!mode.isNullOrBlank()) "$base • $mode" else base
+                        updateNotification(text, force = true)
+                    }
+                }
+            )
             try {
                 server.start()
                 proxyServer = server
@@ -199,7 +242,6 @@ class ProxyService : Service() {
                 runCatching { server.stop() }
                 proxyServer = null
                 networkMonitor?.stop()
-                releaseWakeLock()
                 updateRunningState(false)
                 updateNotification(getString(R.string.notification_error, e.message ?: "error"), force = true)
                 delay(2500L)
@@ -232,7 +274,6 @@ class ProxyService : Service() {
             if (srv != null) {
                 runCatching { srv.stop() }
             }
-            releaseWakeLock()
             _liveMetrics.value = ProxyLiveMetrics()
             updateRunningState(false)
             if (stopServiceSelf) {
@@ -254,35 +295,30 @@ class ProxyService : Service() {
         stopSelf()
     }
 
+    /**
+     * Zero-CPU background telemetry loop:
+     * Completely suspends when no UI screen is observing [liveMetrics] (0 wakeups/hour while minimized
+     * or screen-off). Resumes immediately the instant the app UI opens and streams 1 Hz metrics.
+     */
     private fun startStatsLoop(server: TgWsProxyServer) {
         stopStatsLoop()
         statsJob = serviceScope.launch {
             var prevUp = 0L
             var prevDown = 0L
-            var prevActive = -1L
-            var prevRouteMode: String? = null
             var prevSampleMs = SystemClock.elapsedRealtime()
             while (isActive && _isRunning.value) {
-                val uiVisible = _liveMetrics.subscriptionCount.value > 0
-                val trafficIdle = server.isTrafficIdle()
-
-                // Release PARTIAL_WAKE_LOCK during idle so Android CPU enters deep sleep
-                if (server.isTrafficIdle(WAKELOCK_IDLE_RELEASE_MS) && wakeLockHeld.get()) {
-                    releaseWakeLock()
+                if (_liveMetrics.subscriptionCount.value == 0) {
+                    _liveMetrics.subscriptionCount.first { it > 0 }
+                    if (!isActive || !_isRunning.value) break
+                    val stNow = server.stats
+                    prevUp = stNow.bytesUp.get()
+                    prevDown = stNow.bytesDown.get()
+                    prevSampleMs = SystemClock.elapsedRealtime()
+                    publishLiveSnapshot(server, speedUp = 0L, speedDown = 0L)
                 }
 
-                val intervalMs = when {
-                    uiVisible -> STATS_UI_VISIBLE_MS
-                    !trafficIdle -> STATS_BG_ACTIVE_MS
-                    else -> STATS_BG_IDLE_MS
-                }
-                if (uiVisible) {
-                    delay(intervalMs)
-                } else {
-                    withTimeoutOrNull(intervalMs) {
-                        _liveMetrics.subscriptionCount.first { it > 0 }
-                    }
-                }
+                delay(STATS_UI_VISIBLE_MS)
+                if (_liveMetrics.subscriptionCount.value == 0) continue
 
                 val nowMs = SystemClock.elapsedRealtime()
                 val elapsedSec = ((nowMs - prevSampleMs).coerceAtLeast(250L)) / 1000.0
@@ -291,47 +327,43 @@ class ProxyService : Service() {
                 val st = server.stats
                 val up = st.bytesUp.get()
                 val down = st.bytesDown.get()
-                val active = st.connectionsActive.get()
-                val routeMode = server.currentRouteModeBadge()
-                val trafficChanged = (up != prevUp) || (down != prevDown) || (active != prevActive)
-                val routeModeChanged = routeMode != prevRouteMode
                 val speedUp = ((up - prevUp).coerceAtLeast(0L) / elapsedSec).toLong()
                 val speedDown = ((down - prevDown).coerceAtLeast(0L) / elapsedSec).toLong()
                 prevUp = up
                 prevDown = down
-                prevActive = active
-                prevRouteMode = routeMode
 
-                val visibleNow = _liveMetrics.subscriptionCount.value > 0
-                if (visibleNow) {
-                    val next = ProxyLiveMetrics(
-                        bytesUp = up,
-                        bytesDown = down,
-                        speedUpBps = speedUp,
-                        speedDownBps = speedDown,
-                        activeConnections = active,
-                        wsConnections = st.connectionsWs.get(),
-                        h2Connections = st.connectionsH2.get(),
-                        cfConnections = st.connectionsCfProxy.get(),
-                        tcpConnections = st.connectionsTcpFallback.get(),
-                        activeRoutes = st.recentRoutes(),
-                        activePort = server.config.port,
-                        routeFailures = st.routeFailures.get(),
-                        autoTuneSummary = server.currentAutoTuneSummary(),
-                        activeRouteMode = routeMode
-                    )
-                    if (_liveMetrics.value != next) {
-                        _liveMetrics.value = next
-                    }
-                }
+                publishLiveSnapshot(server, speedUp = speedUp, speedDown = speedDown)
 
-                if (trafficChanged || routeModeChanged) {
-                    val totalStr = ProxyConstants.humanBytes(up + down)
-                    val base = getString(R.string.notification_traffic, totalStr, active.toInt())
-                    val text = if (!routeMode.isNullOrBlank()) "$base • $routeMode" else base
-                    updateNotification(text, force = routeModeChanged)
-                }
+                val active = st.connectionsActive.get()
+                val routeMode = server.currentRouteModeBadge()
+                val totalStr = ProxyConstants.humanBytes(up + down)
+                val base = getString(R.string.notification_traffic, totalStr, active.toInt())
+                val text = if (!routeMode.isNullOrBlank()) "$base • $routeMode" else base
+                updateNotification(text)
             }
+        }
+    }
+
+    private fun publishLiveSnapshot(server: TgWsProxyServer, speedUp: Long, speedDown: Long) {
+        val st = server.stats
+        val next = ProxyLiveMetrics(
+            bytesUp = st.bytesUp.get(),
+            bytesDown = st.bytesDown.get(),
+            speedUpBps = speedUp,
+            speedDownBps = speedDown,
+            activeConnections = st.connectionsActive.get(),
+            wsConnections = st.connectionsWs.get(),
+            h2Connections = st.connectionsH2.get(),
+            cfConnections = st.connectionsCfProxy.get(),
+            tcpConnections = st.connectionsTcpFallback.get(),
+            activeRoutes = st.recentRoutes(),
+            activePort = server.config.port,
+            routeFailures = st.routeFailures.get(),
+            autoTuneSummary = server.currentAutoTuneSummary(),
+            activeRouteMode = server.currentRouteModeBadge()
+        )
+        if (_liveMetrics.value != next) {
+            _liveMetrics.value = next
         }
     }
 
@@ -370,45 +402,6 @@ class ProxyService : Service() {
         super.onTaskRemoved(rootIntent)
         if (_isRunning.value) {
             ProxyLogger.debug("App task swiped from recents; ForegroundService remains active")
-        }
-    }
-
-    /**
-     * Adaptive WakeLock: acquired lazily on real Telegram traffic with a short 60s lease,
-     * refreshed at most once every 30s while traffic flows, and released automatically after 45s idle.
-     */
-    private fun touchWakeLock() {
-        val now = SystemClock.elapsedRealtime()
-        if (wakeLockHeld.get() && (now - wakeLockLastAcquireMs.get()) < WAKELOCK_REFRESH_THRESHOLD_MS) {
-            return
-        }
-        synchronized(wakeLockLock) {
-            val nowLocked = SystemClock.elapsedRealtime()
-            if (wakeLockHeld.get() && (nowLocked - wakeLockLastAcquireMs.get()) < WAKELOCK_REFRESH_THRESHOLD_MS) {
-                return
-            }
-            runCatching {
-                val wl = wakeLock ?: run {
-                    val pm = getSystemService(POWER_SERVICE) as PowerManager
-                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TgWsProxy::ServiceWakeLock").apply {
-                        setReferenceCounted(false)
-                        wakeLock = this
-                    }
-                }
-                wl.acquire(WAKELOCK_LEASE_MS)
-                wakeLockLastAcquireMs.set(nowLocked)
-                wakeLockHeld.set(true)
-            }
-        }
-    }
-
-    private fun releaseWakeLock() {
-        synchronized(wakeLockLock) {
-            runCatching {
-                wakeLock?.let { if (it.isHeld) it.release() }
-            }
-            wakeLockHeld.set(false)
-            wakeLockLastAcquireMs.set(0L)
         }
     }
 
@@ -495,13 +488,13 @@ class ProxyService : Service() {
 
     override fun onDestroy() {
         stopStatsLoop()
+        unregisterScreenReceiver()
         networkMonitor?.stop()
         val srv = proxyServer
         proxyServer = null
         if (srv != null) {
             CoroutineScope(Dispatchers.IO).launch { runCatching { srv.stop() } }
         }
-        releaseWakeLock()
         if (_isRunning.value) {
             updateRunningState(false)
         }

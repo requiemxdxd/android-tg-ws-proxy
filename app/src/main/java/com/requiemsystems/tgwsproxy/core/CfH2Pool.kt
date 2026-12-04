@@ -291,7 +291,7 @@ class CfH2Pool(
             .readTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS)
             .writeTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS)
             .callTimeout(REQUEST_TIMEOUT_SEC + 5, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
+            .pingInterval(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(false)
             .eventListenerFactory {
@@ -323,6 +323,22 @@ class CfH2Pool(
     suspend fun evictIdleAndClearCooldowns() {
         failedUntilMs.clear()
         setupRetryAfterMs.clear()
+        withContext(Dispatchers.IO) {
+            runCatching { sharedConnectionPool.evictAll() }
+        }
+    }
+
+    /**
+     * Closes idle HTTP/2 lanes (with no active media channels) during screen-off sleep
+     * so OkHttp's H2 PING timer doesn't wake the radio while the phone is locked.
+     */
+    suspend fun closeIdleLanesForSleep() {
+        val idleLanes = lanes.entries.filter { it.value.channels.isEmpty() }
+        for ((host, lane) in idleLanes) {
+            if (lanes.remove(host, lane)) {
+                lane.close()
+            }
+        }
         withContext(Dispatchers.IO) {
             runCatching { sharedConnectionPool.evictAll() }
         }

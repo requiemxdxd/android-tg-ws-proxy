@@ -146,6 +146,26 @@ class WsPool(
         }
     }
 
+    /**
+     * Suspends all background rotation/refill timers and closes idle sockets during screen-off sleep
+     * while preserving ISP failure backoffs for blocked direct routes.
+     */
+    suspend fun suspendForSleep() {
+        val jobs: List<Job>
+        val sockets = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            jobs = refilling.values + rotating.values
+            for (bucket in idle.values) {
+                for (e in bucket) sockets.add(e.ws)
+                bucket.clear()
+            }
+            refilling.clear()
+            rotating.clear()
+        }
+        jobs.forEach { it.cancel() }
+        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+    }
+
     suspend fun close() {
         val jobs: List<Job>
         val sockets = ArrayList<RawWebSocket>()
@@ -170,7 +190,7 @@ class WsPool(
     }
 
     private fun scheduleRefillLocked(key: Key, targetIp: String, domains: List<String>) {
-        if (config.poolSize <= 0 || !scope.isActive) return
+        if (config.poolSize <= 0 || !scope.isActive || isIdleProvider()) return
         scheduleRotationLocked(key, targetIp, domains)
         val now = monotonicMs()
         if (refilling[key]?.isActive == true || now < (refillAfterMs[key] ?: 0L)) {
@@ -288,7 +308,12 @@ class WsPool(
                         scheduleRefillLocked(key, targetIp, domains)
                     }
                     if (proxyIdle) {
-                        sleepMs = WS_POOL_IDLE_CHECK_MS
+                        if (kept.isEmpty()) {
+                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            return
+                        }
+                        val nextExp = kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS }
+                        sleepMs = (nextExp - monotonicMs()).coerceAtLeast(1_000L)
                     } else {
                         var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
                         if (kept.isNotEmpty()) {
@@ -543,6 +568,26 @@ class CfWorkerPool(
         }
     }
 
+    /**
+     * Suspends all background rotation/refill timers and closes idle sockets during screen-off sleep
+     * while preserving ISP failure backoffs for blocked direct routes.
+     */
+    suspend fun suspendForSleep() {
+        val jobs: List<Job>
+        val sockets = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            jobs = refilling.values + rotating.values
+            for (bucket in idle.values) {
+                for (e in bucket) sockets.add(e.ws)
+                bucket.clear()
+            }
+            refilling.clear()
+            rotating.clear()
+        }
+        jobs.forEach { it.cancel() }
+        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+    }
+
     suspend fun close() {
         val jobs: List<Job>
         val sockets = ArrayList<RawWebSocket>()
@@ -571,7 +616,7 @@ class CfWorkerPool(
     }
 
     private fun scheduleRefillLocked(dc: Int, fallbackDst: String, workerDomains: List<String>) {
-        if (config.poolSize <= 0 || workerDomains.isEmpty() || !scope.isActive) return
+        if (config.poolSize <= 0 || workerDomains.isEmpty() || !scope.isActive || isIdleProvider()) return
         scheduleRotationLocked(dc, fallbackDst, workerDomains)
         val now = monotonicMs()
         if (refilling[dc]?.isActive == true ||
@@ -677,7 +722,12 @@ class CfWorkerPool(
                         scheduleRefillLocked(dc, fallbackDst, workerDomains)
                     }
                     if (proxyIdle) {
-                        sleepMs = WS_POOL_IDLE_CHECK_MS
+                        if (kept.isEmpty()) {
+                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            return
+                        }
+                        val nextExp = kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS }
+                        sleepMs = (nextExp - monotonicMs()).coerceAtLeast(1_000L)
                     } else {
                         var wakeAt = now + WS_POOL_CHECK_INTERVAL_MS
                         if (kept.isNotEmpty()) {
@@ -808,6 +858,26 @@ class CfWsPool(
         }
     }
 
+    /**
+     * Suspends all background rotation/refill timers and closes idle sockets during screen-off sleep
+     * while preserving ISP failure backoffs for blocked direct routes.
+     */
+    suspend fun suspendForSleep() {
+        val jobs: List<Job>
+        val sockets = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            jobs = refilling.values + rotating.values
+            for (bucket in idle.values) {
+                for (e in bucket) sockets.add(e.ws)
+                bucket.clear()
+            }
+            refilling.clear()
+            rotating.clear()
+        }
+        jobs.forEach { it.cancel() }
+        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+    }
+
     suspend fun close() {
         val jobs: List<Job>
         val sockets = ArrayList<RawWebSocket>()
@@ -827,7 +897,7 @@ class CfWsPool(
     }
 
     private fun scheduleRefillLocked(dc: Int) {
-        if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
+        if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive || isIdleProvider()) return
         if (CfWebSocket.isCfInGlobalCooldown()) return
         scheduleRotationLocked(dc)
         val now = monotonicMs()
@@ -873,7 +943,12 @@ class CfWsPool(
                         scheduleRefillLocked(dc)
                     }
                     if (proxyIdle) {
-                        sleepMs = CF_WS_IDLE_CHECK_MS
+                        if (kept.isEmpty()) {
+                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            return
+                        }
+                        val nextExp = kept.minOf { it.createdMs + CF_WS_POOL_MAX_AGE_MS }
+                        sleepMs = (nextExp - monotonicMs()).coerceAtLeast(1_000L)
                     } else {
                         var wakeAt = now + CF_WS_CHECK_INTERVAL_MS
                         if (kept.isNotEmpty()) {
@@ -1062,6 +1137,26 @@ class TcpWarmPool(
         stale.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
     }
 
+    /**
+     * Suspends all background rotation/refill timers and closes idle sockets during screen-off sleep
+     * while preserving ISP failure backoffs for blocked direct routes.
+     */
+    suspend fun suspendForSleep() {
+        val jobs: List<Job>
+        val sockets = ArrayList<Socket>()
+        mutex.withLock {
+            jobs = refilling.values + rotating.values
+            for (bucket in idle.values) {
+                for (e in bucket) sockets.add(e.socket)
+                bucket.clear()
+            }
+            refilling.clear()
+            rotating.clear()
+        }
+        jobs.forEach { it.cancel() }
+        sockets.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+    }
+
     suspend fun close() {
         val jobs: List<Job>
         val sockets = ArrayList<Socket>()
@@ -1081,7 +1176,7 @@ class TcpWarmPool(
     }
 
     private fun scheduleRefillLocked(key: Pair<String, Int>) {
-        if (config.poolSize <= 0 || !scope.isActive) return
+        if (config.poolSize <= 0 || !scope.isActive || isIdleProvider()) return
         scheduleRotationLocked(key)
         val now = monotonicMs()
         if ((idle[key]?.size ?: 0) >= 1) return
@@ -1170,7 +1265,12 @@ class TcpWarmPool(
                         scheduleRefillLocked(key)
                     }
                     if (proxyIdle) {
-                        sleepMs = TCP_IDLE_CHECK_MS
+                        if (kept.isEmpty()) {
+                            expired.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+                            return
+                        }
+                        val nextExp = kept.minOf { it.createdMs + TCP_POOL_MAX_AGE_MS }
+                        sleepMs = (nextExp - monotonicMs()).coerceAtLeast(1_000L)
                     } else {
                         var wakeAt = now + TCP_CHECK_INTERVAL_MS
                         if (kept.isNotEmpty()) {
