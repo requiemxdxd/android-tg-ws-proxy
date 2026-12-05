@@ -138,6 +138,30 @@ KEY_PASSWORD=your_key_password
 
 ---
 
+## Криптография и проверка подлинности APK
+
+Каждый официальный релиз подписывается **APK Signature Scheme v2 + v3** (без устаревшего JAR v1) выделенным RSA-2048 ключом, а к релизу прилагаются `SHA256SUMS`, отсоединенная RSA-подпись `SHA256SUMS.sig` и публичный сертификат:
+
+- **Subject:** `CN=TG WS Proxy, OU=Mobile, O=requiemsystems, L=Global, C=US`
+- **Certificate SHA-256:** `691ae8296f61de93558707f09fb5e5e5dccec516489c6e4e6b16d060af0d9db8`
+- **Public Key SHA-256:** `ac0c551156b64fe19f796e9bea09c01bbf95c427465a6e2ba289812f6cf5c2a5`
+- **Публичный сертификат в репозитории:** [`security/release-signing-cert.pem`](security/release-signing-cert.pem) и [`security/release-signing-pubkey.pem`](security/release-signing-pubkey.pem)
+
+### Проверка контрольной суммы и подписи
+
+```bash
+# 1. Проверить SHA-256 хэш APK
+sha256sum -c SHA256SUMS
+
+# 2. Проверить RSA-подпись файла SHA256SUMS публичным ключом из репозитория
+openssl dgst -sha256 -verify release-signing-pubkey.pem -signature SHA256SUMS.sig SHA256SUMS
+
+# 3. Проверить V2/V3-подпись самого APK и отпечаток сертификата
+apksigner verify --verbose --print-certs TG-WS-Proxy-v*-release.apk
+```
+
+---
+
 ## Структура проекта
 
 ```text
