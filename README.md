@@ -18,6 +18,10 @@
 
 Протокольное ядро совместимо с [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (`v1.12.0`) и полностью реализовано на **чистом Kotlin + OkHttp HTTP/2**.
 
+<p align="center">
+  <img src="docs/screenshots/proxy-home-v1.2.0.jpg" alt="TG WS Proxy v1.2.0" width="320" />
+</p>
+
 ---
 
 ## Содержание
@@ -36,13 +40,13 @@
 
 | Категория | Что умеет приложение |
 | :--- | :--- |
-| **Чистое ядро** | 100% Kotlin + OkHttp HTTP/2 — без Python, Rust, JNA и нативных `.so`-библиотек (~1.9 MB APK) |
-| **Ускорение медиа** | Выделенный пул **Cloudflare HTTP/2 (`CfH2Pool`)** для фото, видео и файлов с Idle Poll Replay, учётом квоты трафика и keepalive `20s` |
-| **Автоподбор маршрутов** | Фоновый `RouteAutoTuner` без задержки старта замеряет RTT по доменам Cloudflare, ранжирует самые быстрые и сам выбирает чистый TLS, **TLS Split (`Rec / SNI / 2B`)**, порт `80` или прямой TCP; **Happy Eyeballs** (`1.5с`) страхует от любых сбоев |
-| **Защита от фантомных зависаний** | `HealthMonitor` при пробуждении после простоя мгновенно сбрасывает протухшие NAT-сокеты в пулах, а активный **WebSocket Ping/Pong + First-Reply Watchdog** рвёт «зомби»-соединения за секунды вместо 10–30с таймаутов |
+| **Чистое ядро** | 100% Kotlin + OkHttp HTTP/2 — без Python, Rust, JNA и нативных `.so`-библиотек (~2.0 MB APK) |
+| **Ускорение медиа** | Выделенный пул **Cloudflare HTTP/2 (`CfH2Pool`)** для фото, видео и файлов с Idle Poll Replay, учётом квоты трафика и keepalive `45s` |
+| **Автоподбор маршрутов** | Фоновый `RouteAutoTuner` без задержки старта замеряет RTT по доменам Cloudflare, ранжирует самые быстрые и сам выбирает чистый TLS, **TLS Split (`Авто` / `Rec` / `SNI` / `2B`)**, порт `80` или прямой TCP; **Happy Eyeballs** (`1.5с`) страхует от любых сбоев |
+| **Защита от фантомных зависаний** | `HealthMonitor` при возврате в Telegram мгновенно сбрасывает протухшие NAT-сокеты, а событийный **WebSocket Ping/Pong + 4.5 с Watchdog** рвёт «зомби»-соединения без 10–30с таймаутов |
+| **Умный сон и батарея** | Без `PARTIAL_WAKE_LOCK`: через 60 с тишины при выключенном экране пулы и H2-линии усыпляются (`SCREEN_OFF`), а при включении экрана (`SCREEN_ON`) активный пул прогревается ещё на экране блокировки |
 | **Fake TLS (`ee`-секрет)** | Опциональная маскировка локального handshake с произвольным SNI-доменом |
-| **Стабильность в фоне** | `ForegroundService` с постоянным счётчиком трафика, кнопками управления в уведомлении и защитой от энергосбережения |
-| **Смена сети без обрывов** | `NetworkMonitor` отслеживает переключение Wi-Fi ↔ мобильная сеть и автоматически сбрасывает протухшие сокеты и DNS-кэш |
+| **Смена сети без обрывов** | `NetworkMonitor` (500 мс дебаунс) при переходе Wi-Fi ↔ мобильная сеть сбрасывает пулы, 20-минутный DNS-кэш и TLS 1.3 PSK-сессии и запускает автоподбор под нового оператора |
 | **Быстрый доступ** | Плитка в шторке быстрых настроек (**Quick Settings Tile**) + опциональный автозапуск при включении телефона |
 | **Material 3 / Material You** | Поддержка системных динамических цветов, углублённая контрастная светлая/тёмная темы и **8 встроенных палитр** |
 | **Диагностика** | Проверка доступности маршрутов с замером задержки (ms), живые метрики скорости/сессий, поиск по логам и экспорт в `.txt` |
@@ -151,10 +155,10 @@ KEY_PASSWORD=your_key_password
 
 ```bash
 # 1. Проверить SHA-256 хэш APK
-sha256sum -c SHA256SUMS
+sha256sum -c verify-SHA256SUMS
 
-# 2. Проверить RSA-подпись файла SHA256SUMS публичным ключом из репозитория
-openssl dgst -sha256 -verify release-signing-pubkey.pem -signature SHA256SUMS.sig SHA256SUMS
+# 2. Проверить RSA-подпись файла verify-SHA256SUMS публичным ключом
+openssl dgst -sha256 -verify verify-signing-pubkey.pem -signature verify-SHA256SUMS.sig verify-SHA256SUMS
 
 # 3. Проверить V2/V3-подпись самого APK и отпечаток сертификата
 apksigner verify --verbose --print-certs TG-WS-Proxy-v*-release.apk
@@ -166,7 +170,7 @@ apksigner verify --verbose --print-certs TG-WS-Proxy-v*-release.apk
 
 ```text
 app/src/main/java/com/requiemsystems/tgwsproxy/
-├── core/                  # Сетевое ядро (MTProto, Fake TLS, WsPool, CfH2Pool, CfWsPool, диагностика, логгер)
+├── core/                  # Сетевое ядро (MTProto, Fake TLS, RouteAutoTuner, TlsSplitSocket, пулы WS/H2/TCP, диагностика, AppUpdater)
 ├── ui/
 │   ├── components/        # Карточки, кнопка питания, навигационная панель, бейджи маршрутов
 │   ├── screens/           # Экраны «Прокси», «Настройки», «Логи», «Инфо»
