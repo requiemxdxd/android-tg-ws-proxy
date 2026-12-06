@@ -131,6 +131,8 @@
     <string name="about_author_subtitle">requiemsystems · github.com/requiemxdxd</string>
     <string name="about_repo_label">Репозиторий на GitHub</string>
     <string name="about_repo_subtitle">github.com/requiemxdxd/android-tg-ws-proxy</string>
+    <string name="about_discussions_label">Обсуждения (Discussions)</string>
+    <string name="about_discussions_subtitle">Вопросы по провайдерам, идеи и обмен опытом</string>
     <string name="about_core_label">Ядро</string>
     <string name="about_core_subtitle">github.com/Flowseal/tg-ws-proxy</string>
     <string name="auto_check_updates_title">Автопроверка обновлений</string>
@@ -157,6 +159,11 @@
     <string name="build_report">Скопировать диагностический отчёт</string>
     <string name="build_report_subtitle">Устройство, настройки и последние ошибки</string>
     <string name="report_copied">Отчёт скопирован</string>
+    <string name="report_problem">Сообщить о проблеме</string>
+    <string name="report_problem_subtitle">Открыть GitHub Issue с моделью телефона и версией Android</string>
+    <string name="changelog_dialog_title">Список изменений</string>
+    <string name="changelog_all_releases">Все релизы</string>
+    <string name="current_version_changelog">## Исправления\n- **Стабильная загрузка медиа:** устранена гонка `ClosedReceiveChannelException` в `bridgeWsReencrypt`, `bridgeTcpReencrypt` и `CfH2Pool`, из-за которой медиа зависали в бесконечном поиске стратегии.\n- **Защита от флаппинга доменов:** добавлен кулдаун `4 сек` на смену активного CF-домена для одного DC, чтобы параллельные медиа-потоки подхватывали новый домен, а не сбрасывали его.\n- **Мягкий фоллбэк пула:** протухший сокет из пула отбрасывается без понижения рабочего домена и лишних перезапусков автоподбора.\n\n## Раздел «Инфо» и интерфейс\n- **Поддержка Markdown:** окно чейнжлога и окно обновлений теперь аккуратно рендерят заголовки, списки, **жирный текст**, *курсив* и `код`.\n- **Чейнжлог по нажатию на версию:** нажмите на значок версии в шапке «Инфо», чтобы посмотреть изменения текущей сборки.\n- **Сообщить о проблеме:** открывает предзаполненный GitHub Issue с моделью телефона, версией Android, конфигом и последними ошибками.\n- **Обсуждения (Discussions):** быстрая ссылка в блоке «О проекте» для вопросов по провайдерам и идей.</string>
     <string name="help_title">Как работает маршрутизация</string>
     <string name="help_subtitle">Прямой пул WS, Cloudflare HTTP/2 для медиа и резервный порт 80</string>
     <string name="understood">Готово</string>

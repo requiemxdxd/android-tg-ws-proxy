@@ -238,6 +238,13 @@ class RawWebSocket private constructor(
 
         data class DecodedFrame(val opcode: Int, val payload: ByteArray, val fin: Boolean)
 
+        internal fun wrapConnectedSocketForTest(socket: Socket): RawWebSocket =
+            RawWebSocket(
+                socket = socket,
+                input = BufferedInputStream(socket.getInputStream(), 65536),
+                output = BufferedOutputStream(socket.getOutputStream(), 65536)
+            )
+
         suspend fun connect(
             host: String,
             domain: String,

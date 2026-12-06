@@ -26,8 +26,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -68,7 +71,10 @@ import com.requiemsystems.tgwsproxy.core.ReleaseUpdateInfo
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
 import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
+import com.requiemsystems.tgwsproxy.ui.components.VersionChangelogDialog
 import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 private const val UPSTREAM_REPO_URL = "https://github.com/Flowseal/tg-ws-proxy"
 
@@ -83,6 +89,7 @@ fun AboutScreen(
 ) {
     val context = LocalContext.current
     var showHelpSheet by remember { mutableStateOf(false) }
+    var showChangelogDialog by remember { mutableStateOf(false) }
 
     val settings by settingsStore.appSettings.collectAsStateWithLifecycle(initialValue = AppSettings())
     val cs = MaterialTheme.colorScheme
@@ -129,19 +136,30 @@ fun AboutScreen(
                     color = cs.onPrimaryContainer
                 )
                 Surface(
+                    onClick = { showChangelogDialog = true },
                     shape = CircleShape,
                     color = cs.primary,
                     contentColor = cs.onPrimary
                 ) {
-                    Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = stringResource(R.string.changelog_dialog_title),
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                 }
             }
             Text(
@@ -229,6 +247,37 @@ fun AboutScreen(
             )
             HorizontalDivider(color = hairlineColor())
             AboutRow(
+                title = stringResource(R.string.report_problem),
+                subtitle = stringResource(R.string.report_problem_subtitle),
+                onClick = {
+                    val issueUrl = buildGitHubIssueUrl(
+                        manufacturer = Build.MANUFACTURER,
+                        model = Build.MODEL,
+                        androidRelease = Build.VERSION.RELEASE,
+                        sdkInt = Build.VERSION.SDK_INT,
+                        appVersion = BuildConfig.VERSION_NAME,
+                        coreVersion = ProxyConstants.CORE_UPSTREAM_VERSION,
+                        port = settings.port,
+                        poolSize = settings.poolSize,
+                        cfEnabled = settings.cfproxyEnabled,
+                        h2Enabled = settings.cfH2MediaEnabled,
+                        tlsSplitMode = settings.tlsSplitMode,
+                        logs = ProxyLogger.logs.value
+                    )
+                    ExternalLinks.openUrl(context, issueUrl)
+                },
+                leading = {
+                    Icon(
+                        imageVector = Icons.Rounded.BugReport,
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
+            )
+            HorizontalDivider(color = hairlineColor())
+            AboutRow(
                 title = stringResource(R.string.help_title),
                 subtitle = stringResource(R.string.help_subtitle),
                 onClick = { showHelpSheet = true },
@@ -273,6 +322,21 @@ fun AboutScreen(
                 leading = {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_github),
+                        contentDescription = null,
+                        tint = cs.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                showArrow = true
+            )
+            HorizontalDivider(color = hairlineColor())
+            AboutRow(
+                title = stringResource(R.string.about_discussions_label),
+                subtitle = stringResource(R.string.about_discussions_subtitle),
+                onClick = { ExternalLinks.openUrl(context, AppUpdater.DISCUSSIONS_URL) },
+                leading = {
+                    Icon(
+                        imageVector = Icons.Rounded.Forum,
                         contentDescription = null,
                         tint = cs.primary,
                         modifier = Modifier.size(18.dp)
@@ -339,6 +403,18 @@ fun AboutScreen(
                 }
             }
         }
+    }
+
+    if (showChangelogDialog) {
+        VersionChangelogDialog(
+            versionName = BuildConfig.VERSION_NAME,
+            changelogMarkdown = stringResource(R.string.current_version_changelog),
+            onOpenReleases = {
+                showChangelogDialog = false
+                ExternalLinks.openUrl(context, AppUpdater.RELEASES_URL)
+            },
+            onDismiss = { showChangelogDialog = false }
+        )
     }
 }
 
@@ -430,9 +506,70 @@ private fun buildDiagnosticReport(
     }
     return buildString {
         appendLine("TG WS Proxy v${BuildConfig.VERSION_NAME} (Core v${ProxyConstants.CORE_UPSTREAM_VERSION}) by requiemsystems")
-        appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+        appendLine("Device: ${formatDeviceName(Build.MANUFACTURER, Build.MODEL)} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
         appendLine("Config: port=$port pool=$poolSize cf=$cfEnabled h2=$h2Enabled tlsSplit=$tlsSplitMode")
         appendLine("Recent warnings/errors:")
         append(errText)
     }
+}
+
+internal fun formatDeviceName(manufacturer: String, model: String): String {
+    val cleanManufacturer = manufacturer.trim()
+    val cleanModel = model.trim()
+    if (cleanManufacturer.isEmpty()) return cleanModel
+    if (cleanModel.isEmpty()) return cleanManufacturer
+    return if (cleanModel.startsWith(cleanManufacturer, ignoreCase = true)) {
+        cleanModel
+    } else {
+        val displayManufacturer = cleanManufacturer.replaceFirstChar { it.uppercase() }
+        "$displayManufacturer $cleanModel"
+    }
+}
+
+internal fun buildGitHubIssueUrl(
+    manufacturer: String,
+    model: String,
+    androidRelease: String,
+    sdkInt: Int,
+    appVersion: String,
+    coreVersion: String,
+    port: String,
+    poolSize: Int,
+    cfEnabled: Boolean,
+    h2Enabled: Boolean,
+    tlsSplitMode: String,
+    logs: List<LogEntry>
+): String {
+    val device = formatDeviceName(manufacturer, model)
+    val recentErrors = logs.asReversed()
+        .filter { it.priority >= 5 }
+        .take(6)
+        .map { e ->
+            val lvl = if (e.priority >= 6) "ERR" else "WRN"
+            val msg = e.message.replace('\n', ' ').take(140)
+            "[${e.timestamp} $lvl] $msg${if (e.count > 1) " (x${e.count})" else ""}"
+        }
+
+    val body = buildString {
+        appendLine("### Устройство / Device")
+        appendLine("- **Модель / Model:** $device")
+        appendLine("- **Android:** Android $androidRelease (API $sdkInt)")
+        appendLine("- **Приложение / App:** v$appVersion (Core v$coreVersion)")
+        appendLine("- **Конфиг / Config:** `port=$port pool=$poolSize cf=$cfEnabled h2=$h2Enabled tlsSplit=$tlsSplitMode`")
+        appendLine()
+        appendLine("### Описание проблемы / Description")
+        appendLine("<!-- Опишите, что произошло, какой провайдер/оператор и как воспроизвести -->")
+        appendLine()
+        appendLine("### Последние ошибки / Recent logs")
+        appendLine("```text")
+        if (recentErrors.isEmpty()) {
+            appendLine("none")
+        } else {
+            recentErrors.forEach { appendLine(it) }
+        }
+        append("```")
+    }
+
+    val encodedBody = URLEncoder.encode(body, StandardCharsets.UTF_8.name()).replace("+", "%20")
+    return "${AppUpdater.ISSUES_NEW_URL}?labels=bug&body=$encodedBody"
 }

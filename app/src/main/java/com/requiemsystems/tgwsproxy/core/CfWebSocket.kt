@@ -17,9 +17,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class CfBalancer {
+    companion object {
+        private const val DC_SWITCH_COOLDOWN_MS = 4_000L
+    }
+
     private var domains: List<String> = emptyList()
     private var rankedOrder: List<String> = emptyList()
     private val dcToDomain = HashMap<Int, String>()
+    private val dcLastSwitchMonoMs = HashMap<Int, Long>()
+
+    private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
     @Synchronized
     fun allDomains(): List<String> = domains.toList()
@@ -33,6 +40,7 @@ class CfBalancer {
         domains = domainsList.toList()
         rankedOrder = emptyList()
         dcToDomain.clear()
+        dcLastSwitchMonoMs.clear()
         for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
             dcToDomain[dcId] = domains.random()
         }
@@ -49,6 +57,7 @@ class CfBalancer {
         val rest = domains.filter { it !in valid }
         rankedOrder = valid + rest
         val best = valid.first()
+        dcLastSwitchMonoMs.clear()
         for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
             dcToDomain[dcId] = best
         }
@@ -56,24 +65,42 @@ class CfBalancer {
 
     /**
      * Demotes a stalling/failing domain so the next connection switches to the next fastest candidate.
+     * Protected by a per-DC cooldown so a burst of parallel media sockets never flaps through all domains.
      */
     @Synchronized
-    fun demoteDomain(dcId: Int, badDomain: String) {
-        if (domains.size <= 1) return
+    fun demoteDomain(dcId: Int, badDomain: String, ignoreCooldown: Boolean = false): Boolean {
+        if (domains.size <= 1) return false
+        val now = monoMs()
+        if (!ignoreCooldown) {
+            val lastSwitch = dcLastSwitchMonoMs[dcId] ?: 0L
+            if (lastSwitch > 0L && (now - lastSwitch) < DC_SWITCH_COOLDOWN_MS) {
+                return false
+            }
+        }
         val currentOrder = if (rankedOrder.isNotEmpty()) rankedOrder else domains
-        val next = currentOrder.firstOrNull { it != badDomain } ?: return
+        val next = currentOrder.firstOrNull { it != badDomain } ?: return false
+        var changed = false
         if (dcToDomain[dcId] == badDomain) {
             dcToDomain[dcId] = next
+            dcLastSwitchMonoMs[dcId] = now
+            changed = true
         }
         if (rankedOrder.isNotEmpty() && badDomain in rankedOrder) {
             rankedOrder = rankedOrder.filter { it != badDomain } + badDomain
         }
+        return changed
     }
 
     @Synchronized
     fun updateDomainForDc(dcId: Int, domain: String): Boolean {
         if (dcToDomain[dcId] == domain) return false
+        val now = monoMs()
+        val lastSwitch = dcLastSwitchMonoMs[dcId] ?: 0L
+        if (lastSwitch > 0L && (now - lastSwitch) < DC_SWITCH_COOLDOWN_MS) {
+            return false
+        }
         dcToDomain[dcId] = domain
+        dcLastSwitchMonoMs[dcId] = now
         return true
     }
 

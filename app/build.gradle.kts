@@ -6,7 +6,7 @@ plugins {
 }
 
 base {
-    archivesName.set("TG-WS-Proxy-v1.2.0")
+    archivesName.set("TG-WS-Proxy-v1.2.1")
 }
 
 android {
@@ -17,8 +17,8 @@ android {
         applicationId = "com.requiemsystems.tgwsproxy"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.2.0"
+        versionCode = 9
+        versionName = "1.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -93,6 +93,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 

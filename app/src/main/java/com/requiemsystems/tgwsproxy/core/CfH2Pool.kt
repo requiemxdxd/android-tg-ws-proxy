@@ -8,6 +8,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -205,28 +206,41 @@ class CfH2Pool(
                         onBytesTransferred(body.size)
                         channel.send(body, quick = quick, replay = false)
                     }
+                } catch (_: CancellationException) {
+                } catch (_: ClosedReceiveChannelException) {
                 } catch (_: EOFException) {
-                    // Normal client disconnect
+                } catch (_: IOException) {
                 }
             }
 
             val downloadJob = launch(Dispatchers.IO) {
-                while (isActive) {
-                    val replyBody = channel.receive()
-                    channel.markDelivering(true)
-                    try {
-                        val encoded = encodeReply(replyBody, protoTag)
-                        writeNative(encoded)
-                        stats.bytesDown.addAndGet(replyBody.size.toLong())
-                        onBytesTransferred(replyBody.size)
-                    } finally {
-                        channel.markDelivering(false)
+                try {
+                    while (isActive) {
+                        val replyBody = channel.receive()
+                        channel.markDelivering(true)
+                        try {
+                            val encoded = encodeReply(replyBody, protoTag)
+                            writeNative(encoded)
+                            stats.bytesDown.addAndGet(replyBody.size.toLong())
+                            onBytesTransferred(replyBody.size)
+                        } finally {
+                            channel.markDelivering(false)
+                        }
                     }
+                } catch (_: CancellationException) {
+                } catch (_: ClosedReceiveChannelException) {
+                } catch (_: EOFException) {
+                } catch (_: IOException) {
                 }
             }
 
             val recoverJob = launch(Dispatchers.IO) {
-                channel.recoverLoop()
+                try {
+                    channel.recoverLoop()
+                } catch (_: CancellationException) {
+                } catch (_: ClosedReceiveChannelException) {
+                } catch (_: IOException) {
+                }
             }
 
             try {

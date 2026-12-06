@@ -66,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -112,7 +113,7 @@ fun ProxyScreen(
     val isVerifiedRunning by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
     val settings by settingsStore.appSettings.collectAsStateWithLifecycle(initialValue = AppSettings())
 
-    if (!settings.isLoaded) {
+    if (!settings.isLoaded && !LocalInspectionMode.current) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
         }

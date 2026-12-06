@@ -10,6 +10,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -603,8 +604,19 @@ class TgWsProxyServer(
             val ctx = MtProtoCrypto.buildCryptoCtx(hs.clientDecPrekeyIv, secretBytes, relayInit)
 
             val ws = wsPool?.get(dc, isMedia, isTestDc)
-            if (ws == null) {
-                val splitterFb = runCatching { MsgSplitter(hs.protoInt) }.getOrNull()
+            val splitter = runCatching { MsgSplitter(hs.protoInt) }.getOrNull()
+            val wsReady = if (ws != null) {
+                try {
+                    ws.sendInit(relayInit)
+                    true
+                } catch (_: Exception) {
+                    ws.closeNow()
+                    false
+                }
+            } else {
+                false
+            }
+            if (!wsReady || ws == null) {
                 val ok = doFallback(
                     clientStream = clientStream,
                     relayInit = relayInit,
@@ -615,7 +627,7 @@ class TgWsProxyServer(
                     isMedia = isMedia,
                     mediaTag = mediaTag,
                     ctx = ctx,
-                    splitter = splitterFb,
+                    splitter = splitter,
                     protoTag = hs.protoTag
                 )
                 if (!ok) {
@@ -630,8 +642,6 @@ class TgWsProxyServer(
             stats.connectionsWs.incrementAndGet()
             stats.recordRoute("WS Pool")
 
-            val splitter = runCatching { MsgSplitter(hs.protoInt) }.getOrNull()
-            ws.sendInit(relayInit)
             bridgeWsReencrypt(
                 clientStream = clientStream,
                 ws = ws,
@@ -643,6 +653,7 @@ class TgWsProxyServer(
                 splitter = splitter
             )
         } catch (_: CancellationException) {
+        } catch (_: ClosedReceiveChannelException) {
         } catch (_: EOFException) {
         } catch (e: IOException) {
             if (!stopping) {
@@ -844,31 +855,33 @@ class TgWsProxyServer(
             cfWsPool?.warmDc(dc)
         }
 
-        return try {
-            stats.connectionsCfProxy.incrementAndGet()
-            stats.recordRoute("CF WS")
+        try {
             ws.sendInit(relayInit)
-            bridgeWsReencrypt(
-                clientStream = clientStream,
-                ws = ws,
-                label = label,
-                ctx = ctx,
-                dc = dc,
-                dcBadge = dcBadge,
-                routeBadge = "CF WS",
-                splitter = splitter,
-                cfDomain = chosenDomain
-            )
-            true
         } catch (e: Exception) {
             runCatching { ws.close() }
-            if (chosenDomain.isNotEmpty()) {
-                balancer.demoteDomain(dc, chosenDomain)
+            if (e !is CancellationException && e !is ClosedReceiveChannelException) {
+                if (!wasPooled && chosenDomain.isNotEmpty() && balancer.demoteDomain(dc, chosenDomain)) {
+                    autoTuner?.scheduleProbe("cf-init-err")
+                }
+                ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
             }
-            autoTuner?.scheduleProbe("cf-init-err")
-            ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
-            false
+            return false
         }
+
+        stats.connectionsCfProxy.incrementAndGet()
+        stats.recordRoute("CF WS")
+        bridgeWsReencrypt(
+            clientStream = clientStream,
+            ws = ws,
+            label = label,
+            ctx = ctx,
+            dc = dc,
+            dcBadge = dcBadge,
+            routeBadge = "CF WS",
+            splitter = splitter,
+            cfDomain = chosenDomain
+        )
+        return true
     }
 
     private suspend fun openDirectTcpSocket(
@@ -979,26 +992,29 @@ class TgWsProxyServer(
             connected
         }
 
-        return try {
-            stats.connectionsCfProxy.incrementAndGet()
-            stats.recordRoute("Worker")
+        try {
             ws.sendInit(relayInit)
-            bridgeWsReencrypt(
-                clientStream = clientStream,
-                ws = ws,
-                label = label,
-                ctx = ctx,
-                dc = dc,
-                dcBadge = dcBadge,
-                routeBadge = "Worker",
-                splitter = null
-            )
-            true
         } catch (e: Exception) {
             runCatching { ws.close() }
-            ProxyLogger.warn("[$label] CF Worker sendInit failed ($workerDomain): ${e.message}", dcBadge = dcBadge, routeBadge = "Worker")
-            false
+            if (e !is CancellationException && e !is ClosedReceiveChannelException) {
+                ProxyLogger.warn("[$label] CF Worker sendInit failed ($workerDomain): ${e.message}", dcBadge = dcBadge, routeBadge = "Worker")
+            }
+            return false
         }
+
+        stats.connectionsCfProxy.incrementAndGet()
+        stats.recordRoute("Worker")
+        bridgeWsReencrypt(
+            clientStream = clientStream,
+            ws = ws,
+            label = label,
+            ctx = ctx,
+            dc = dc,
+            dcBadge = dcBadge,
+            routeBadge = "Worker",
+            splitter = null
+        )
+        return true
     }
 
     private suspend fun cfProxyFallback(
@@ -1040,31 +1056,33 @@ class TgWsProxyServer(
             cfWsPool?.warmDc(dc)
         }
 
-        return try {
-            stats.connectionsCfProxy.incrementAndGet()
-            stats.recordRoute("CF WS")
+        try {
             ws.sendInit(relayInit)
-            bridgeWsReencrypt(
-                clientStream = clientStream,
-                ws = ws,
-                label = label,
-                ctx = ctx,
-                dc = dc,
-                dcBadge = dcBadge,
-                routeBadge = "CF WS",
-                splitter = splitter,
-                cfDomain = chosenDomain
-            )
-            true
         } catch (e: Exception) {
             runCatching { ws.close() }
-            if (chosenDomain.isNotEmpty()) {
-                balancer.demoteDomain(dc, chosenDomain)
+            if (e !is CancellationException && e !is ClosedReceiveChannelException) {
+                if (pooled == null && chosenDomain.isNotEmpty() && balancer.demoteDomain(dc, chosenDomain)) {
+                    autoTuner?.scheduleProbe("cf-init-err")
+                }
+                ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
             }
-            autoTuner?.scheduleProbe("cf-init-err")
-            ProxyLogger.warn("[$label] CF WS init failed: ${e.message}", dcBadge = dcBadge, routeBadge = "CF WS")
-            false
+            return false
         }
+
+        stats.connectionsCfProxy.incrementAndGet()
+        stats.recordRoute("CF WS")
+        bridgeWsReencrypt(
+            clientStream = clientStream,
+            ws = ws,
+            label = label,
+            ctx = ctx,
+            dc = dc,
+            dcBadge = dcBadge,
+            routeBadge = "CF WS",
+            splitter = splitter,
+            cfDomain = chosenDomain
+        )
+        return true
     }
 
     private suspend fun tcpFallback(
@@ -1129,7 +1147,7 @@ class TgWsProxyServer(
         }
     }
 
-    private suspend fun bridgeWsReencrypt(
+    internal suspend fun bridgeWsReencrypt(
         clientStream: ClientStream,
         ws: RawWebSocket,
         label: String,
@@ -1258,105 +1276,108 @@ class TgWsProxyServer(
         val watchdogJob = launch(Dispatchers.IO) {
             var pingInFlightSinceMs = 0L
             var recvSnapshotBeforePing = 0L
-            while (isActive && !ws.isClosed) {
-                val nowBeforeSleep = monoMs()
-                val recvBefore = ws.lastRecvMonoMs
-                val upPktsBefore = upPackets.get()
-                val downPktsBefore = downPackets.get()
-                val lastUpBefore = lastUpAtMs.get()
-                val awaitingFirstReply = upPktsBefore > 0L && downPktsBefore == 0L
-                val awaitingPostIdleReply = lastUpBefore > recvBefore && (lastUpBefore - recvBefore) >= WS_POST_IDLE_GAP_MS
-                val activePingEligible = screenOn &&
-                    (nowBeforeSleep - lastActivityMonoMs.get()) < WS_BACKGROUND_PING_WINDOW_MS
+            try {
+                while (isActive && !ws.isClosed) {
+                    val nowBeforeSleep = monoMs()
+                    val recvBefore = ws.lastRecvMonoMs
+                    val upPktsBefore = upPackets.get()
+                    val downPktsBefore = downPackets.get()
+                    val lastUpBefore = lastUpAtMs.get()
+                    val awaitingFirstReply = upPktsBefore > 0L && downPktsBefore == 0L
+                    val awaitingPostIdleReply = lastUpBefore > recvBefore && (lastUpBefore - recvBefore) >= WS_POST_IDLE_GAP_MS
+                    val activePingEligible = screenOn &&
+                        (nowBeforeSleep - lastActivityMonoMs.get()) < WS_BACKGROUND_PING_WINDOW_MS
 
-                when {
-                    awaitingFirstReply || awaitingPostIdleReply || pingInFlightSinceMs > 0L -> {
-                        withTimeoutOrNull(WATCHDOG_ACTIVE_POLL_MS) {
-                            watchdogWakeup.receive()
+                    val closedSignal = when {
+                        awaitingFirstReply || awaitingPostIdleReply || pingInFlightSinceMs > 0L -> {
+                            withTimeoutOrNull(WATCHDOG_ACTIVE_POLL_MS) {
+                                watchdogWakeup.receiveCatching().isClosed
+                            } == true
+                        }
+                        activePingEligible -> {
+                            val untilPingMs = (WS_PING_IDLE_MS - (nowBeforeSleep - recvBefore)).coerceAtLeast(1_500L)
+                            withTimeoutOrNull(untilPingMs) {
+                                watchdogWakeup.receiveCatching().isClosed
+                            } == true
+                        }
+                        else -> {
+                            // Deep sleep / screen OFF: zero timer wakeups until Telegram actually sends a packet!
+                            watchdogWakeup.receiveCatching().isClosed
                         }
                     }
-                    activePingEligible -> {
-                        val untilPingMs = (WS_PING_IDLE_MS - (nowBeforeSleep - recvBefore)).coerceAtLeast(1_500L)
-                        withTimeoutOrNull(untilPingMs) {
-                            watchdogWakeup.receive()
+                    if (closedSignal || !isActive || ws.isClosed) break
+
+                    val now = monoMs()
+                    val recvAt = ws.lastRecvMonoMs
+                    val upPkts = upPackets.get()
+                    val downPkts = downPackets.get()
+                    val firstUp = firstUpAtMs.get()
+                    val lastUp = lastUpAtMs.get()
+
+                    // 1) First-reply zombie check (real client request stalled -> re-probe route)
+                    if (upPkts > 0L && downPkts == 0L && firstUp > 0L &&
+                        (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS
+                    ) {
+                        closeReason.set("zombie-no-reply")
+                        ProxyLogger.warn(
+                            "[$label] $dcBadge нет ответа от сервера (${WS_FIRST_REPLY_TIMEOUT_MS / 1000}с) — мгновенный сброс",
+                            dcBadge = dcBadge,
+                            routeBadge = routeBadge
+                        )
+                        if (routeBadge == "CF WS" && !cfDomain.isNullOrEmpty()) {
+                            balancer.demoteDomain(dc, cfDomain)
                         }
+                        ws.closeNow()
+                        scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = true, probeReason = "stall") }
+                        break
                     }
-                    else -> {
-                        // Deep sleep / screen OFF: zero timer wakeups until Telegram actually sends a packet!
-                        val signal = watchdogWakeup.receiveCatching()
-                        if (signal.isClosed) break
-                    }
-                }
-                if (!isActive || ws.isClosed) break
 
-                val now = monoMs()
-                val recvAt = ws.lastRecvMonoMs
-                val upPkts = upPackets.get()
-                val downPkts = downPackets.get()
-                val firstUp = firstUpAtMs.get()
-                val lastUp = lastUpAtMs.get()
-
-                // 1) First-reply zombie check (real client request stalled -> re-probe route)
-                if (upPkts > 0L && downPkts == 0L && firstUp > 0L &&
-                    (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS
-                ) {
-                    closeReason.set("zombie-no-reply")
-                    ProxyLogger.warn(
-                        "[$label] $dcBadge нет ответа от сервера (${WS_FIRST_REPLY_TIMEOUT_MS / 1000}с) — мгновенный сброс",
-                        dcBadge = dcBadge,
-                        routeBadge = routeBadge
-                    )
-                    if (routeBadge == "CF WS" && !cfDomain.isNullOrEmpty()) {
-                        balancer.demoteDomain(dc, cfDomain)
-                    }
-                    ws.closeNow()
-                    scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = true, probeReason = "stall") }
-                    break
-                }
-
-                // 2) Post-idle wakeup zombie check (Telegram sent packet on a NAT-dropped idle socket)
-                if (lastUp > recvAt &&
-                    (lastUp - recvAt) >= WS_POST_IDLE_GAP_MS &&
-                    (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
-                ) {
-                    closeReason.set("zombie-stale-wakeup")
-                    ProxyLogger.warn(
-                        "[$label] $dcBadge зависший сокет после простоя — разморозка и переподключение",
-                        dcBadge = dcBadge,
-                        routeBadge = routeBadge
-                    )
-                    ws.closeNow()
-                    scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = false, probeReason = "stale-wakeup") }
-                    break
-                }
-
-                // 3) Periodic RFC 6455 Ping/Pong keepalive (ONLY while screen is ON & recently active)
-                val recentlyActive = screenOn && (now - lastActivityMonoMs.get()) < WS_BACKGROUND_PING_WINDOW_MS
-                if (pingInFlightSinceMs > 0L) {
-                    if (recvAt > recvSnapshotBeforePing) {
-                        pingInFlightSinceMs = 0L
-                    } else if ((now - pingInFlightSinceMs) >= WS_PONG_TIMEOUT_MS) {
-                        closeReason.set("ping-timeout")
-                        ProxyLogger.debug(
-                            "[$label] $dcBadge WS ping timeout — закрытие мёртвого сокета",
+                    // 2) Post-idle wakeup zombie check (Telegram sent packet on a NAT-dropped idle socket)
+                    if (lastUp > recvAt &&
+                        (lastUp - recvAt) >= WS_POST_IDLE_GAP_MS &&
+                        (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
+                    ) {
+                        closeReason.set("zombie-stale-wakeup")
+                        ProxyLogger.warn(
+                            "[$label] $dcBadge зависший сокет после простоя — разморозка и переподключение",
                             dcBadge = dcBadge,
                             routeBadge = routeBadge
                         )
                         ws.closeNow()
+                        scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = false, probeReason = "stale-wakeup") }
                         break
                     }
-                } else if (recentlyActive && (now - recvAt) >= WS_PING_IDLE_MS) {
-                    recvSnapshotBeforePing = recvAt
-                    pingInFlightSinceMs = now
-                    lastPingSentAtMs.set(now)
-                    try {
-                        ws.sendPing()
-                    } catch (_: Exception) {
-                        closeReason.set("ping-write-err")
-                        ws.closeNow()
-                        break
+
+                    // 3) Periodic RFC 6455 Ping/Pong keepalive (ONLY while screen is ON & recently active)
+                    val recentlyActive = screenOn && (now - lastActivityMonoMs.get()) < WS_BACKGROUND_PING_WINDOW_MS
+                    if (pingInFlightSinceMs > 0L) {
+                        if (recvAt > recvSnapshotBeforePing) {
+                            pingInFlightSinceMs = 0L
+                        } else if ((now - pingInFlightSinceMs) >= WS_PONG_TIMEOUT_MS) {
+                            closeReason.set("ping-timeout")
+                            ProxyLogger.debug(
+                                "[$label] $dcBadge WS ping timeout — закрытие мёртвого сокета",
+                                dcBadge = dcBadge,
+                                routeBadge = routeBadge
+                            )
+                            ws.closeNow()
+                            break
+                        }
+                    } else if (recentlyActive && (now - recvAt) >= WS_PING_IDLE_MS) {
+                        recvSnapshotBeforePing = recvAt
+                        pingInFlightSinceMs = now
+                        lastPingSentAtMs.set(now)
+                        try {
+                            ws.sendPing()
+                        } catch (_: Exception) {
+                            closeReason.set("ping-write-err")
+                            ws.closeNow()
+                            break
+                        }
                     }
                 }
+            } catch (_: CancellationException) {
+            } catch (_: ClosedReceiveChannelException) {
             }
         }
 
@@ -1366,8 +1387,8 @@ class TgWsProxyServer(
                 downJob.onJoin {}
             }
         } finally {
-            watchdogWakeup.close()
             watchdogJob.cancel()
+            watchdogWakeup.close()
             sendQueue.close()
             upReadJob.cancel()
             upWriteJob.cancel()
@@ -1441,37 +1462,40 @@ class TgWsProxyServer(
         }
 
         val watchdogJob = launch(Dispatchers.IO) {
-            while (isActive && !remoteSocket.isClosed) {
-                val firstUpBefore = firstUpAtMs.get()
-                val lastUpBefore = lastUpAtMs.get()
-                val lastDownBefore = lastDownAtMs.get()
-                val awaitingReply = (firstUpBefore > 0L && downBytes.get() == 0L) ||
-                    (lastUpBefore > lastDownBefore && (lastUpBefore - lastDownBefore) >= WS_POST_IDLE_GAP_MS)
-                if (awaitingReply) {
-                    withTimeoutOrNull(WATCHDOG_ACTIVE_POLL_MS) {
-                        watchdogWakeup.receive()
+            try {
+                while (isActive && !remoteSocket.isClosed) {
+                    val firstUpBefore = firstUpAtMs.get()
+                    val lastUpBefore = lastUpAtMs.get()
+                    val lastDownBefore = lastDownAtMs.get()
+                    val awaitingReply = (firstUpBefore > 0L && downBytes.get() == 0L) ||
+                        (lastUpBefore > lastDownBefore && (lastUpBefore - lastDownBefore) >= WS_POST_IDLE_GAP_MS)
+                    val closedSignal = if (awaitingReply) {
+                        withTimeoutOrNull(WATCHDOG_ACTIVE_POLL_MS) {
+                            watchdogWakeup.receiveCatching().isClosed
+                        } == true
+                    } else {
+                        watchdogWakeup.receiveCatching().isClosed
                     }
-                } else {
-                    val signal = watchdogWakeup.receiveCatching()
-                    if (signal.isClosed) break
+                    if (closedSignal || !isActive || remoteSocket.isClosed) break
+                    val now = monoMs()
+                    val firstUp = firstUpAtMs.get()
+                    val lastUp = lastUpAtMs.get()
+                    val lastDown = lastDownAtMs.get()
+                    if (firstUp > 0L && downBytes.get() == 0L && (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS) {
+                        runCatching { remoteSocket.close() }
+                        break
+                    }
+                    if (lastUp > lastDown &&
+                        (lastUp - lastDown) >= WS_POST_IDLE_GAP_MS &&
+                        (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
+                    ) {
+                        runCatching { remoteSocket.close() }
+                        scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = false, probeReason = "tcp-stale-wakeup") }
+                        break
+                    }
                 }
-                if (!isActive || remoteSocket.isClosed) break
-                val now = monoMs()
-                val firstUp = firstUpAtMs.get()
-                val lastUp = lastUpAtMs.get()
-                val lastDown = lastDownAtMs.get()
-                if (firstUp > 0L && downBytes.get() == 0L && (now - firstUp) >= WS_FIRST_REPLY_TIMEOUT_MS) {
-                    runCatching { remoteSocket.close() }
-                    break
-                }
-                if (lastUp > lastDown &&
-                    (lastUp - lastDown) >= WS_POST_IDLE_GAP_MS &&
-                    (now - lastUp) >= WS_POST_IDLE_REPLY_TIMEOUT_MS
-                ) {
-                    runCatching { remoteSocket.close() }
-                    scope.launch { flushStalePoolsAfterIdle(triggerAutoProbe = false, probeReason = "tcp-stale-wakeup") }
-                    break
-                }
+            } catch (_: CancellationException) {
+            } catch (_: ClosedReceiveChannelException) {
             }
         }
 
@@ -1481,8 +1505,8 @@ class TgWsProxyServer(
                 downJob.onJoin {}
             }
         } finally {
-            watchdogWakeup.close()
             watchdogJob.cancel()
+            watchdogWakeup.close()
             upJob.cancel()
             downJob.cancel()
             runCatching { remoteSocket.close() }

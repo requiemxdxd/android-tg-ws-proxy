@@ -30,6 +30,9 @@ sealed interface UpdateCheckOutcome {
 object AppUpdater {
     const val AUTHOR_GITHUB_URL = "https://github.com/requiemxdxd"
     const val REPO_GITHUB_URL = "https://github.com/requiemxdxd/android-tg-ws-proxy"
+    const val ISSUES_NEW_URL = "$REPO_GITHUB_URL/issues/new"
+    const val DISCUSSIONS_URL = "$REPO_GITHUB_URL/discussions"
+    const val RELEASES_URL = "$REPO_GITHUB_URL/releases"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/requiemxdxd/android-tg-ws-proxy/releases/latest"
 
     private val apiClient: OkHttpClient by lazy {

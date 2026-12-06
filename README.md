@@ -19,7 +19,9 @@
 Протокольное ядро совместимо с [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (`v1.12.0`) и полностью реализовано на **чистом Kotlin + OkHttp HTTP/2**.
 
 <p align="center">
-  <img src="docs/screenshots/proxy-home-v1.2.0.jpg" alt="TG WS Proxy v1.2.0" width="320" />
+  <img src="docs/screenshots/proxy-home-v1.2.1.png" alt="TG WS Proxy v1.2.1 — Прокси" width="260" />
+  <img src="docs/screenshots/settings-v1.2.1.png" alt="TG WS Proxy v1.2.1 — Настройки" width="260" />
+  <img src="docs/screenshots/about-v1.2.1.png" alt="TG WS Proxy v1.2.1 — О приложении" width="260" />
 </p>
 
 ---

@@ -13,6 +13,8 @@ import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.ProxyStats
 import com.requiemsystems.tgwsproxy.core.RawWebSocket
+import com.requiemsystems.tgwsproxy.core.PlainClientStream
+import com.requiemsystems.tgwsproxy.core.TgWsProxyServer
 import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.core.TlsSplitRelay
 import com.requiemsystems.tgwsproxy.core.TlsSplitSocket
@@ -488,10 +490,117 @@ class ProxyCoreTest {
         assertEquals("b.example", ranked[1])
         assertEquals("a.example", ranked[2])
 
-        balancer.demoteDomain(2, "c.example")
+        // First demotion succeeds
+        assertTrue(balancer.demoteDomain(2, "c.example"))
         val afterDemote = balancer.getDomainsForDc(2)
         assertEquals("b.example", afterDemote[0])
         assertEquals("c.example", afterDemote.last())
+
+        // Burst of parallel demotions within 4s cooldown must NOT flap through remaining domains
+        assertFalse(balancer.demoteDomain(2, "b.example"))
+        assertEquals("b.example", balancer.getDomainsForDc(2)[0])
+        assertFalse(balancer.updateDomainForDc(2, "a.example"))
+        assertEquals("b.example", balancer.getDomainsForDc(2)[0])
+    }
+
+    @Test
+    fun testBridgeWsReencryptConcurrentCloseNoClosedChannelException() = runBlocking {
+        ProxyLogger.clear()
+        val secretHex = "0123456789abcdef0123456789abcdef"
+        val secret = hexToBytes(secretHex)
+        val server = TgWsProxyServer(ProxyConfig(host = "127.0.0.1", port = 0, secret = secretHex))
+        val sessionCount = 24
+        val loopback = java.net.InetAddress.getLoopbackAddress()
+
+        java.net.ServerSocket(0, 64, loopback).use { upstreamSrv ->
+            java.net.ServerSocket(0, 64, loopback).use { clientSrv ->
+                val pairs = (0 until sessionCount).map {
+                    val upClientSock = java.net.Socket(loopback, upstreamSrv.localPort)
+                    val upPeerSock = upstreamSrv.accept()
+                    val cltSock = java.net.Socket(loopback, clientSrv.localPort)
+                    val cltPeerSock = clientSrv.accept()
+                    listOf(upClientSock, upPeerSock, cltSock, cltPeerSock)
+                }
+                val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+                val jobs = pairs.mapIndexed { idx, socks ->
+                    launch(kotlinx.coroutines.Dispatchers.IO) {
+                        try {
+                            val (upClientSock, upPeerSock, cltSock, cltPeerSock) = socks
+
+                            val payload = "media-chunk-$idx-${"x".repeat(120)}".toByteArray()
+                            val replyPayload = "upstream-reply-$idx".toByteArray()
+
+                            // Mock upstream WS: read 1 masked frame, reply with unmasked WS binary frame + OP_CLOSE
+                            val upThread = Thread {
+                                upPeerSock.use { sock ->
+                                    sock.soTimeout = 5_000
+                                    val inp = sock.getInputStream()
+                                    val out = sock.getOutputStream()
+                                    val reqFrame = RawWebSocket.readFrame(inp)
+                                    assertEquals(RawWebSocket.OP_BINARY, reqFrame.opcode)
+                                    out.write(RawWebSocket.buildFrame(RawWebSocket.OP_BINARY, replyPayload, mask = false))
+                                    out.write(RawWebSocket.buildFrame(RawWebSocket.OP_CLOSE, byteArrayOf(0x03, 0xE8.toByte()), mask = false))
+                                    out.flush()
+                                }
+                            }
+                            upThread.start()
+
+                            val cltThread = Thread {
+                                cltSock.use { sock ->
+                                    sock.soTimeout = 5_000
+                                    val out = sock.getOutputStream()
+                                    out.write(payload)
+                                    out.flush()
+                                    val got = ByteArray(replyPayload.size)
+                                    var off = 0
+                                    while (off < got.size) {
+                                        val n = sock.getInputStream().read(got, off, got.size - off)
+                                        if (n <= 0) break
+                                        off += n
+                                    }
+                                    assertArrayEquals(replyPayload, got)
+                                }
+                            }
+                            cltThread.start()
+
+                            val key = ByteArray(32) { 0x11 }
+                            val iv = ByteArray(16) { 0x22 }
+                            val ctx = com.requiemsystems.tgwsproxy.core.CryptoCtx(
+                                cltDec = AesCtrStream(key, iv),
+                                cltEnc = AesCtrStream(key, iv),
+                                tgEnc = AesCtrStream(key, iv),
+                                tgDec = AesCtrStream(key, iv)
+                            )
+                            val ws = RawWebSocket.wrapConnectedSocketForTest(upClientSock)
+                            val clientStream = PlainClientStream(cltPeerSock, "test-$idx", 32 * 1024)
+
+                            withTimeout(5_000L) {
+                                server.bridgeWsReencrypt(
+                                    clientStream = clientStream,
+                                    ws = ws,
+                                    label = "test-$idx",
+                                    ctx = ctx,
+                                    dc = 2,
+                                    dcBadge = "DC2m",
+                                    routeBadge = "CF WS",
+                                    splitter = null,
+                                    cfDomain = "pclead.co.uk"
+                                )
+                            }
+
+                            upThread.join(3_000)
+                            cltThread.join(3_000)
+                        } catch (t: Throwable) {
+                            failures.add(t)
+                        }
+                    }
+                }
+                jobs.forEach { it.join() }
+                assertTrue("Expected zero bridge failures, got: $failures", failures.isEmpty())
+                val errorLogs = ProxyLogger.logs.value.filter { it.priority >= 6 }
+                assertTrue("Expected zero error logs, got: $errorLogs", errorLogs.isEmpty())
+            }
+        }
     }
 
     @Test
@@ -505,5 +614,114 @@ class ProxyCoreTest {
         assertTrue(CfWebSocket.isCfInGlobalCooldown())
         CfWebSocket.recordCfSuccess()
         assertFalse(CfWebSocket.isCfInGlobalCooldown())
+    }
+
+    @Test
+    fun testMarkdownParserBlocksAndInlineTokens() {
+        val sample = """
+            ## Исправления
+            - **Стабильность:** фикс `ClosedReceiveChannelException` и *курсив*
+              - Вложенный пункт с [ссылкой](https://github.com/requiemxdxd/android-tg-ws-proxy)
+            1. Первый шаг
+            > Цитата
+            ---
+            ```text
+            sha256sum -c verify-SHA256SUMS
+            ```
+            Обычный текст с c*.uk
+        """.trimIndent()
+
+        val blocks = com.requiemsystems.tgwsproxy.ui.components.parseMarkdownBlocks(sample)
+        assertEquals(8, blocks.size)
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Heading(2, "Исправления"),
+            blocks[0]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Bullet(
+                "**Стабильность:** фикс `ClosedReceiveChannelException` и *курсив*",
+                indentLevel = 0
+            ),
+            blocks[1]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Bullet(
+                "Вложенный пункт с [ссылкой](https://github.com/requiemxdxd/android-tg-ws-proxy)",
+                indentLevel = 1
+            ),
+            blocks[2]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Numbered("1", "Первый шаг"),
+            blocks[3]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Quote("Цитата"),
+            blocks[4]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Divider,
+            blocks[5]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.CodeBlock("sha256sum -c verify-SHA256SUMS"),
+            blocks[6]
+        )
+        assertEquals(
+            com.requiemsystems.tgwsproxy.ui.components.MarkdownBlock.Paragraph("Обычный текст с c*.uk"),
+            blocks[7]
+        )
+
+        val inline = com.requiemsystems.tgwsproxy.ui.components.tokenizeInlineMarkdown(
+            "**Bold** `code` *italic* ~~old~~ [GitHub](https://github.com/requiemxdxd)"
+        )
+        assertTrue(inline.contains(com.requiemsystems.tgwsproxy.ui.components.InlineToken.Bold("Bold")))
+        assertTrue(inline.contains(com.requiemsystems.tgwsproxy.ui.components.InlineToken.Code("code")))
+        assertTrue(inline.contains(com.requiemsystems.tgwsproxy.ui.components.InlineToken.Italic("italic")))
+        assertTrue(inline.contains(com.requiemsystems.tgwsproxy.ui.components.InlineToken.Strikethrough("old")))
+        assertTrue(
+            inline.contains(
+                com.requiemsystems.tgwsproxy.ui.components.InlineToken.Link("GitHub", "https://github.com/requiemxdxd")
+            )
+        )
+
+        // Ensure wildcard domains like c*.uk are kept as plain text and not broken by italic parsing
+        val wildcardTokens = com.requiemsystems.tgwsproxy.ui.components.tokenizeInlineMarkdown("soro*.c*.uk")
+        assertEquals(listOf(com.requiemsystems.tgwsproxy.ui.components.InlineToken.Plain("soro*.c*.uk")), wildcardTokens)
+    }
+
+    @Test
+    fun testBuildGitHubIssueUrlPrefillsDeviceAndAndroid() {
+        assertEquals("Google Pixel 9", com.requiemsystems.tgwsproxy.ui.screens.formatDeviceName("google", "Pixel 9"))
+        assertEquals("Xiaomi 14", com.requiemsystems.tgwsproxy.ui.screens.formatDeviceName("Xiaomi", "Xiaomi 14"))
+
+        val url = com.requiemsystems.tgwsproxy.ui.screens.buildGitHubIssueUrl(
+            manufacturer = "google",
+            model = "Pixel 9",
+            androidRelease = "15",
+            sdkInt = 35,
+            appVersion = "1.2.1",
+            coreVersion = "1.12.0",
+            port = "1443",
+            poolSize = 4,
+            cfEnabled = true,
+            h2Enabled = true,
+            tlsSplitMode = "auto",
+            logs = listOf(
+                LogEntry(
+                    key = "err-1",
+                    timestamp = "12:00:00",
+                    message = "Sample timeout error",
+                    isError = true,
+                    priority = 6
+                )
+            )
+        )
+        assertTrue(url.startsWith("${AppUpdater.ISSUES_NEW_URL}?labels=bug&body="))
+        val decoded = java.net.URLDecoder.decode(url.substringAfter("body="), "UTF-8")
+        assertTrue(decoded.contains("Google Pixel 9"))
+        assertTrue(decoded.contains("Android 15 (API 35)"))
+        assertTrue(decoded.contains("v1.2.1 (Core v1.12.0)"))
+        assertTrue(decoded.contains("Sample timeout error"))
     }
 }
