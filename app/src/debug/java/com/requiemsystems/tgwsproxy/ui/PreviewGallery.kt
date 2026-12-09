@@ -18,8 +18,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -104,6 +112,7 @@ fun ProxyScreenPreview() {
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Preview(
     name = "2. Settings Screen (RU)",
     locale = "ru",
@@ -114,12 +123,26 @@ fun ProxyScreenPreview() {
 @Composable
 fun SettingsScreenPreview() {
     val context = LocalContext.current
-    PreviewAppScaffold(selectedIndex = 1) { bottomPadding ->
-        Box(modifier = Modifier.size(0.dp).focusable())
-        SettingsScreen(
-            settingsStore = SettingsStore(context),
-            bottomContentPadding = bottomPadding
-        )
+    val noOpKeyboard = remember {
+        object : SoftwareKeyboardController {
+            override fun show() {}
+            override fun hide() {}
+        }
+    }
+    CompositionLocalProvider(LocalSoftwareKeyboardController provides noOpKeyboard) {
+        PreviewAppScaffold(selectedIndex = 1) { bottomPadding ->
+            val dummyFocus = remember { FocusRequester() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .focusProperties { enter = { FocusRequester.Cancel } }
+            ) {
+                SettingsScreen(
+                    settingsStore = SettingsStore(context),
+                    bottomContentPadding = bottomPadding
+                )
+            }
+        }
     }
 }
 
