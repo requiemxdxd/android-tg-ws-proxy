@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -13,6 +14,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,6 +31,8 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -76,7 +80,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -108,6 +114,7 @@ import com.requiemsystems.tgwsproxy.ui.components.TunnelHopSignature
 import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
 import com.requiemsystems.tgwsproxy.ui.components.semanticNegative
 import com.requiemsystems.tgwsproxy.ui.components.semanticPositive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -141,6 +148,7 @@ fun ProxyScreen(
     }
 
     var isStarting by remember { mutableStateOf(false) }
+    var isStopping by remember { mutableStateOf(false) }
     var applyMode by rememberSaveable { mutableStateOf("packages") }
     var showConnectSheet by remember { mutableStateOf(false) }
     var showDiagnosticsSheet by remember { mutableStateOf(false) }
@@ -148,7 +156,23 @@ fun ProxyScreen(
     var probeResults by remember { mutableStateOf<List<RouteProbeResult>>(emptyList()) }
 
     LaunchedEffect(isRunning, isVerifiedRunning) {
-        if (isVerifiedRunning || !isRunning) {
+        if (isVerifiedRunning) {
+            isStarting = false
+            isStopping = false
+        } else if (!isRunning) {
+            isStarting = false
+            isStopping = false
+        }
+    }
+    LaunchedEffect(isStopping) {
+        if (isStopping) {
+            delay(3_000L)
+            isStopping = false
+        }
+    }
+    LaunchedEffect(isStarting) {
+        if (isStarting) {
+            delay(6_000L)
             isStarting = false
         }
     }
@@ -178,9 +202,10 @@ fun ProxyScreen(
         "https://t.me/proxy?server=$linkHost&port=$port&secret=$secretWithPrefix"
     }
 
-    val isConnecting = isStarting || (isRunning && !isVerifiedRunning)
+    val isConnecting = (isStarting || (isRunning && !isVerifiedRunning)) && !isStopping
+    val effectiveRunning = isVerifiedRunning && !isStopping
     val statusText = when {
-        isVerifiedRunning -> stringResource(R.string.status_connected)
+        effectiveRunning -> stringResource(R.string.status_connected)
         isConnecting -> stringResource(R.string.status_connecting)
         else -> stringResource(R.string.status_disconnected)
     }
@@ -255,18 +280,13 @@ fun ProxyScreen(
 
     val cs = MaterialTheme.colorScheme
     val heroBg by animateColorAsState(
-        targetValue = if (isVerifiedRunning) {
+        targetValue = if (effectiveRunning) {
             lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.48f)
         } else {
             cs.surfaceContainer
         },
         animationSpec = ExpressiveEffectsSpring,
         label = "hero_card_bg"
-    )
-    val heroCorner by animateDpAsState(
-        targetValue = if (isVerifiedRunning) 26.dp else 32.dp,
-        animationSpec = ExpressiveShapeSpring,
-        label = "hero_card_corner"
     )
     val autoTuneSummaryFlow = remember {
         ProxyService.liveMetrics
@@ -326,88 +346,108 @@ fun ProxyScreen(
             )
         }
 
-        // ─── Card 1: Expressive Borderless Hero Control Surface ───
+        // ─── Card 1: Borderless Hero Control Surface (fixed height — zero vertical jump on toggle) ───
         ExpressiveCard(
             containerColor = heroBg,
-            shape = RoundedCornerShape(heroCorner),
+            shape = RoundedCornerShape(28.dp),
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             TunnelControlHeaderRow(
                 statusText = statusText,
                 endpoint = "$linkHost:$port",
-                isVerifiedRunning = isVerifiedRunning,
+                isVerifiedRunning = effectiveRunning,
                 isConnecting = isConnecting,
                 onToggle = {
-                    if (isRunning || isStarting) {
-                        ProxyController.stop(context)
-                    } else {
-                        isStarting = true
-                        scope.launch {
-                            val started = ProxyController.startFromSavedSettings(
-                                context = context,
-                                showInvalidPortToast = true
-                            )
-                            if (!started) isStarting = false
+                    when {
+                        isRunning -> {
+                            if (!isStopping) {
+                                isStopping = true
+                                isStarting = false
+                                ProxyController.stop(context)
+                            }
+                        }
+                        isStarting -> {
+                            isStarting = false
+                            ProxyController.stop(context)
+                        }
+                        !isStopping -> {
+                            isStarting = true
+                            scope.launch {
+                                val started = ProxyController.startFromSavedSettings(
+                                    context = context,
+                                    showInvalidPortToast = true
+                                )
+                                if (!started) isStarting = false
+                            }
                         }
                     }
                 }
             )
 
-            AnimatedVisibility(
-                visible = isVerifiedRunning,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                val tuneText = if (effectiveRunning) liveAutoTuneSummary else null
+                AnimatedVisibility(
+                    visible = !tuneText.isNullOrBlank(),
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(120))
                 ) {
-                    val tuneText = liveAutoTuneSummary
-                    if (!tuneText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = cs.surface.copy(alpha = 0.40f),
-                            contentColor = cs.onSurface
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(cs.primary)
-                                )
-                                Text(
-                                    text = stringResource(R.string.telemetry_auto_tuned, tuneText),
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontFeatureSettings = "tnum"
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = cs.surface.copy(alpha = 0.40f),
-                        contentColor = cs.onSurfaceVariant
+                        color = cs.surface.copy(alpha = 0.42f),
+                        contentColor = cs.onSurface
                     ) {
-                        Text(
-                            text = stringResource(R.string.pool_short, settings.poolSize),
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(cs.primary)
+                            )
+                            Text(
+                                text = stringResource(R.string.telemetry_auto_tuned, tuneText.orEmpty()),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
+                }
+                val poolChipBg by animateColorAsState(
+                    targetValue = if (effectiveRunning) {
+                        cs.surface.copy(alpha = 0.42f)
+                    } else {
+                        cs.surfaceContainerHigh
+                    },
+                    animationSpec = ExpressiveEffectsSpring,
+                    label = "pool_chip_bg"
+                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = poolChipBg,
+                    contentColor = cs.onSurfaceVariant
+                ) {
+                    Text(
+                        text = stringResource(R.string.pool_short, settings.poolSize),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
                 }
             }
         }
@@ -456,7 +496,9 @@ fun ProxyScreen(
                 shape = RoundedCornerShape(connectCorner),
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = cs.secondaryContainer,
-                    contentColor = cs.onSecondaryContainer
+                    contentColor = cs.onSecondaryContainer,
+                    disabledContainerColor = cs.surfaceContainerHigh,
+                    disabledContentColor = cs.onSurfaceVariant.copy(alpha = 0.62f)
                 )
             ) {
                 Icon(
@@ -565,6 +607,7 @@ fun ProxyScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -677,11 +720,22 @@ private fun TunnelControlHeaderRow(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            AnimatedContent(
+                targetState = statusText,
+                transitionSpec = {
+                    fadeIn(tween(180, easing = ExpressiveEase)) togetherWith
+                        fadeOut(tween(140, easing = ExpressiveEase))
+                },
+                label = "hero_status_text"
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             TunnelHopSignature(
                 endpoint = endpoint,
                 activeRoute = activeRoute,
@@ -970,10 +1024,15 @@ private fun RouteDiagnosticsSheetContent(
     val okColor = semanticPositive()
     val errColor = semanticNegative()
     val cs = MaterialTheme.colorScheme
+    val windowHeightDp = with(LocalDensity.current) {
+        LocalWindowInfo.current.containerSize.height.toDp()
+    }
+    val maxListHeight = (windowHeightDp * 0.56f).coerceIn(240.dp, 520.dp)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1009,101 +1068,113 @@ private fun RouteDiagnosticsSheetContent(
             val bestWorking = remember(results) {
                 results.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
             }
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (bestWorking != null) cs.primaryContainer else cs.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxListHeight)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (bestWorking != null) cs.primaryContainer else cs.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = if (bestWorking != null) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = if (bestWorking != null) okColor else errColor,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (bestWorking != null) {
-                                "Рабочий маршрут: ${bestWorking.routeBadge} · ${bestWorking.latencyMs} ms"
-                            } else {
-                                "Ни один из проверенных маршрутов не ответил"
-                            },
-                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                            color = if (bestWorking != null) cs.onPrimaryContainer else cs.onSurface
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (bestWorking != null) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = if (bestWorking != null) okColor else errColor,
+                            modifier = Modifier.size(18.dp)
                         )
-                        val failedCount = remember(results) { results.count { !it.ok } }
-                        if (bestWorking != null && failedCount > 0) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Недоступные порты/IP ограничены провайдером — трафик автоматически идёт через ${bestWorking.routeBadge}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onPrimaryContainer.copy(alpha = 0.82f)
+                                text = if (bestWorking != null) {
+                                    stringResource(
+                                        R.string.diagnostics_best_route,
+                                        bestWorking.routeBadge,
+                                        bestWorking.latencyMs ?: 0L
+                                    )
+                                } else {
+                                    stringResource(R.string.diagnostics_none_working)
+                                },
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                color = if (bestWorking != null) cs.onPrimaryContainer else cs.onSurface
                             )
+                            val failedCount = remember(results) { results.count { !it.ok } }
+                            if (bestWorking != null && failedCount > 0) {
+                                Text(
+                                    text = stringResource(R.string.diagnostics_isp_blocked_hint, bestWorking.routeBadge),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onPrimaryContainer.copy(alpha = 0.82f)
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                results.forEach { res ->
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = cs.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    results.forEach { res ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = cs.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                imageVector = if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = if (res.ok) okColor else errColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    MonoTag(
-                                        text = res.routeBadge,
-                                        dotColor = if (res.ok) okColor else errColor
-                                    )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = if (res.ok) okColor else errColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        MonoTag(
+                                            text = res.routeBadge,
+                                            dotColor = if (res.ok) okColor else errColor
+                                        )
+                                        Text(
+                                            text = res.target,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
-                                        text = res.target,
-                                        style = MaterialTheme.typography.bodySmall.copy(
+                                        text = res.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (res.ok) okColor else cs.onSurfaceVariant
+                                    )
+                                }
+                                if (res.latencyMs != null) {
+                                    Text(
+                                        text = "${res.latencyMs} ms",
+                                        style = MaterialTheme.typography.labelMedium.copy(
                                             fontFamily = FontFamily.Monospace,
                                             fontFeatureSettings = "tnum"
                                         ),
-                                        color = cs.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        color = okColor
                                     )
                                 }
-                                Text(
-                                    text = res.detail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (res.ok) okColor else cs.onSurfaceVariant
-                                )
-                            }
-                            if (res.latencyMs != null) {
-                                Text(
-                                    text = "${res.latencyMs} ms",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontFeatureSettings = "tnum"
-                                    ),
-                                    color = okColor
-                                )
                             }
                         }
                     }

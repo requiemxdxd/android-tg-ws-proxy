@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.requiemsystems.tgwsproxy.core.ProxyConfig
 import com.requiemsystems.tgwsproxy.core.ProxyConstants
+import com.requiemsystems.tgwsproxy.core.ProxyDispatchers
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.TgWsProxyServer
 import kotlinx.coroutines.CoroutineScope
@@ -71,7 +72,9 @@ class ProxyService : Service() {
     private var notificationStartedAtMs: Long = 0L
 
     private val lifecycleMutex = Mutex()
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(SupervisorJob() + ProxyDispatchers.control)
+    @Volatile
+    private var latestStartId: Int = 0
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -147,9 +150,11 @@ class ProxyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
-                serviceScope.launch { stopProxyInternal(stopServiceSelf = true) }
+                proxyServer?.abortImmediately()
+                serviceScope.launch { stopProxyInternal(stopServiceSelf = true, stopStartId = startId) }
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
@@ -265,7 +270,7 @@ class ProxyService : Service() {
         startProxyInternal()
     }
 
-    private suspend fun stopProxyInternal(stopServiceSelf: Boolean) {
+    private suspend fun stopProxyInternal(stopServiceSelf: Boolean, stopStartId: Int? = null) {
         lifecycleMutex.withLock {
             updateNotification(getString(R.string.notification_stopping), force = true)
             stopStatsLoop()
@@ -277,23 +282,22 @@ class ProxyService : Service() {
             }
             _liveMetrics.value = ProxyLiveMetrics()
             updateRunningState(false)
-            if (stopServiceSelf) {
-                stopForegroundAndSelf()
+            if (stopServiceSelf && (stopStartId == null || latestStartId == stopStartId)) {
+                stopForegroundAndSelf(stopStartId)
             }
         }
     }
 
-    private fun stopForegroundAndSelf() {
+    private fun stopForegroundAndSelf(stopStartId: Int? = null) {
         notificationStartedAtMs = 0L
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
-        stopSelf()
+        if (stopStartId != null) {
+            stopSelf(stopStartId)
+        } else {
+            stopSelf()
+        }
     }
 
     /**
@@ -494,7 +498,8 @@ class ProxyService : Service() {
         val srv = proxyServer
         proxyServer = null
         if (srv != null) {
-            CoroutineScope(Dispatchers.IO).launch { runCatching { srv.stop() } }
+            srv.abortImmediately()
+            CoroutineScope(ProxyDispatchers.control).launch { runCatching { srv.stop() } }
         }
         if (_isRunning.value) {
             updateRunningState(false)

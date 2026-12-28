@@ -2,7 +2,6 @@ package com.requiemsystems.tgwsproxy.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -102,7 +101,7 @@ class WsPool(
             }
         }
         jobsToCancel.forEach { it.cancel() }
-        flushed.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        flushed.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
         if (enteredQuarantine) {
             ProxyLogger.info(
                 "Прямой WS Pool режется провайдером ($reason) — переход на Cloudflare на ${STALL_QUARANTINE_MS / 60_000} мин",
@@ -149,7 +148,7 @@ class WsPool(
         }
 
         for (ws in staleList) {
-            scope.launch(Dispatchers.IO) { runCatching { ws.close() } }
+            scope.launch(ProxyDispatchers.network) { runCatching { ws.close() } }
         }
         return hit
     }
@@ -204,7 +203,7 @@ class WsPool(
                 }
             }
         }
-        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        stale.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
         if (shouldWarm && scope.isActive) {
             warmup()
         }
@@ -227,7 +226,7 @@ class WsPool(
             rotating.clear()
         }
         jobs.forEach { it.cancel() }
-        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        sockets.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
     }
 
     suspend fun close() {
@@ -263,7 +262,7 @@ class WsPool(
         if (refilling[key]?.isActive == true || now < (refillAfterMs[key] ?: 0L)) {
             return
         }
-        val job = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(ProxyDispatchers.network) {
             runRefill(key, targetIp, domains)
         }
         refilling[key] = job
@@ -271,7 +270,7 @@ class WsPool(
 
     private fun scheduleRotationLocked(key: Key, targetIp: String, domains: List<String>) {
         if (rotating[key]?.isActive == true || !scope.isActive) return
-        val job = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(ProxyDispatchers.network) {
             runRotate(key, targetIp, domains)
         }
         rotating[key] = job
@@ -294,7 +293,7 @@ class WsPool(
                 } else {
                     val rest = coroutineScope {
                         (0 until (needed - 1)).map {
-                            async(Dispatchers.IO) { connectOne(targetIp, domains, path, key.badge()) }
+                            async(ProxyDispatchers.network) { connectOne(targetIp, domains, path, key.badge()) }
                         }.awaitAll().filterNotNull()
                     }
                     listOf(probe) + rest
@@ -302,7 +301,7 @@ class WsPool(
             } else {
                 coroutineScope {
                     (0 until needed).map {
-                        async(Dispatchers.IO) { connectOne(targetIp, domains, path, key.badge()) }
+                        async(ProxyDispatchers.network) { connectOne(targetIp, domains, path, key.badge()) }
                     }.awaitAll().filterNotNull()
                 }
             }
@@ -389,7 +388,7 @@ class WsPool(
                     }
                     if (proxyIdle) {
                         if (kept.isEmpty()) {
-                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            expired.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
                             return
                         }
                         val nextExp = kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS }
@@ -406,7 +405,7 @@ class WsPool(
                         sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
                 }
-                expired.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
+                expired.forEach { scope.launch(ProxyDispatchers.network) { runCatching { it.close() } } }
                 delay(sleepMs)
             }
         } finally {
@@ -518,7 +517,7 @@ class CfWorkerPool(
             scheduleRefillLocked(dc, fallbackDst, workerDomains)
         }
 
-        stale.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
+        stale.forEach { scope.launch(ProxyDispatchers.network) { runCatching { it.close() } } }
         return hit
     }
 
@@ -640,7 +639,7 @@ class CfWorkerPool(
             val fallbacks = ProxyConstants.DC_DEFAULT_IPS.keys.filter { dc -> !config.dcRedirects.containsKey(dc) }
             shouldWarm = fallbacks.any { dc -> (refillFailures[dc] ?: 0) == 0 }
         }
-        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        stale.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
         if (shouldWarm && scope.isActive) {
             warmup()
         }
@@ -663,7 +662,7 @@ class CfWorkerPool(
             rotating.clear()
         }
         jobs.forEach { it.cancel() }
-        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        sockets.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
     }
 
     suspend fun close() {
@@ -704,7 +703,7 @@ class CfWorkerPool(
             return
         }
         val copy = workerDomains.toList()
-        refilling[dc] = scope.launch(Dispatchers.IO) {
+        refilling[dc] = scope.launch(ProxyDispatchers.network) {
             runRefill(dc, fallbackDst, copy)
         }
     }
@@ -712,7 +711,7 @@ class CfWorkerPool(
     private fun scheduleRotationLocked(dc: Int, fallbackDst: String, workerDomains: List<String>) {
         if (rotating[dc]?.isActive == true || !scope.isActive) return
         val copy = workerDomains.toList()
-        rotating[dc] = scope.launch(Dispatchers.IO) {
+        rotating[dc] = scope.launch(ProxyDispatchers.network) {
             runRotate(dc, fallbackDst, copy)
         }
     }
@@ -801,7 +800,7 @@ class CfWorkerPool(
                     }
                     if (proxyIdle) {
                         if (kept.isEmpty()) {
-                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            expired.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
                             return
                         }
                         val nextExp = kept.minOf { it.createdMs + WS_POOL_MAX_AGE_MS }
@@ -818,7 +817,7 @@ class CfWorkerPool(
                         sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
                 }
-                expired.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
+                expired.forEach { scope.launch(ProxyDispatchers.network) { runCatching { it.close() } } }
                 delay(sleepMs)
             }
         } finally {
@@ -893,7 +892,7 @@ class CfWsPool(
                 scheduleRefillLocked(dc)
             }
         }
-        evicted.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        evicted.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
     }
 
     suspend fun get(dc: Int): Pair<RawWebSocket, String>? {
@@ -920,13 +919,13 @@ class CfWsPool(
             scheduleRefillLocked(dc)
         }
 
-        stale.forEach { scope.launch(Dispatchers.IO) { runCatching { it.close() } } }
+        stale.forEach { scope.launch(ProxyDispatchers.network) { runCatching { it.close() } } }
         return hit
     }
 
     fun warmDc(dc: Int) {
         if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ProxyDispatchers.network) {
             mutex.withLock { scheduleRefillLocked(dc) }
         }
     }
@@ -957,7 +956,7 @@ class CfWsPool(
             refillFailures.clear()
             refillAfterMs.clear()
         }
-        stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        stale.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
         if (!CfWebSocket.isCfInGlobalCooldown()) {
             warmup(intArrayOf(2, 4))
         }
@@ -980,7 +979,7 @@ class CfWsPool(
             rotating.clear()
         }
         jobs.forEach { it.cancel() }
-        sockets.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        sockets.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
     }
 
     suspend fun close() {
@@ -1011,7 +1010,7 @@ class CfWsPool(
         if (currentSize >= target) return
         if (refilling[dc]?.isActive == true || now < (refillAfterMs[dc] ?: 0L)) return
 
-        refilling[dc] = scope.launch(Dispatchers.IO) {
+        refilling[dc] = scope.launch(ProxyDispatchers.network) {
             runRefill(dc, target)
         }
     }
@@ -1019,7 +1018,7 @@ class CfWsPool(
     private fun scheduleRotationLocked(dc: Int) {
         if (!config.fallbackCfProxy || config.poolSize <= 0 || !scope.isActive) return
         if (rotating[dc]?.isActive == true) return
-        rotating[dc] = scope.launch(Dispatchers.IO) {
+        rotating[dc] = scope.launch(ProxyDispatchers.network) {
             runRotate(dc)
         }
     }
@@ -1049,7 +1048,7 @@ class CfWsPool(
                     }
                     if (proxyIdle) {
                         if (kept.isEmpty()) {
-                            expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                            expired.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
                             return
                         }
                         val nextExp = kept.minOf { it.createdMs + CF_WS_POOL_MAX_AGE_MS }
@@ -1066,7 +1065,7 @@ class CfWsPool(
                         sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
                 }
-                expired.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+                expired.forEach { ws -> scope.launch(ProxyDispatchers.network) { ws.closeNow() } }
                 delay(sleepMs)
             }
         } finally {
@@ -1081,8 +1080,9 @@ class CfWsPool(
     private suspend fun runRefill(dc: Int, target: Int) {
         val currentJob = kotlin.coroutines.coroutineContext[Job]
         try {
-            val needed = mutex.withLock {
-                target - idle.getOrPut(dc) { ArrayDeque() }.size
+            val (currentSize, needed) = mutex.withLock {
+                val bucket = idle.getOrPut(dc) { ArrayDeque() }
+                bucket.size to (target - bucket.size)
             }
             if (needed <= 0) return
 
@@ -1090,29 +1090,47 @@ class CfWsPool(
             val candidates = balancer.getDomainsForDc(dc).map { base -> base to "kws$dc.$base" }
             if (candidates.isEmpty()) return
 
-            val connected = coroutineScope {
-                (0 until needed).map { slotIdx ->
-                    async(Dispatchers.IO) {
-                        // Spread parallel warm slots across top ranked CF domains so a single
-                        // domain isn't hit with 4+ simultaneous idle sockets.
-                        val rotated = if (candidates.size > 1 && slotIdx > 0) {
-                            val shift = slotIdx % minOf(candidates.size, 3)
-                            candidates.drop(shift) + candidates.take(shift)
-                        } else {
-                            candidates
-                        }
-                        CfWebSocket.connectCfDomains(
-                            candidates = rotated,
-                            label = "cf-pool",
-                            dcBadge = "DC$dc",
-                            secure = secure,
-                            path = ProxyConstants.WS_PATH,
-                            timeoutMs = 6_000L,
-                            bufferSize = config.bufferSize,
-                            tlsSplitMode = tlsSplitProvider()
-                        )
+            // Polite background pool refill: cap simultaneous warm connects to 2 and use single-domain
+            // waveSize=1 per slot so background warmup never triggers a 24-socket mobile SYN storm.
+            val batchCount = minOf(needed, 2)
+            suspend fun connectSlot(slotIdx: Int): Pair<RawWebSocket, String>? {
+                val rotated = if (candidates.size > 1 && slotIdx > 0) {
+                    val shift = slotIdx % minOf(candidates.size, 3)
+                    candidates.drop(shift) + candidates.take(shift)
+                } else {
+                    candidates
+                }
+                return CfWebSocket.connectCfDomains(
+                    candidates = rotated,
+                    label = "cf-pool",
+                    dcBadge = "DC$dc",
+                    secure = secure,
+                    path = ProxyConstants.WS_PATH,
+                    timeoutMs = 5_000L,
+                    bufferSize = config.bufferSize,
+                    tlsSplitMode = tlsSplitProvider(),
+                    waveSize = 1
+                )
+            }
+
+            val connected = if (currentSize == 0 && batchCount > 1) {
+                val probe = connectSlot(0)
+                if (probe == null) {
+                    emptyList()
+                } else {
+                    val rest = coroutineScope {
+                        (1 until batchCount).map { slotIdx ->
+                            async(ProxyDispatchers.network) { connectSlot(slotIdx) }
+                        }.awaitAll().filterNotNull()
                     }
-                }.awaitAll().filterNotNull()
+                    listOf(probe) + rest
+                }
+            } else {
+                coroutineScope {
+                    (0 until batchCount).map { slotIdx ->
+                        async(ProxyDispatchers.network) { connectSlot(slotIdx) }
+                    }.awaitAll().filterNotNull()
+                }
             }
 
             val unused = ArrayList<RawWebSocket>()
@@ -1209,14 +1227,14 @@ class TcpWarmPool(
             }
         }
 
-        stale.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+        stale.forEach { s -> scope.launch(ProxyDispatchers.network) { runCatching { s.close() } } }
         return hit
     }
 
     fun warmEndpoint(dst: String, port: Int) {
         if (config.poolSize <= 0 || !scope.isActive) return
         val key = dst to port
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ProxyDispatchers.network) {
             mutex.withLock { scheduleRefillLocked(key) }
         }
     }
@@ -1247,7 +1265,7 @@ class TcpWarmPool(
                 scheduleRefillLocked(k)
             }
         }
-        stale.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+        stale.forEach { s -> scope.launch(ProxyDispatchers.network) { runCatching { s.close() } } }
     }
 
     /**
@@ -1267,7 +1285,7 @@ class TcpWarmPool(
             rotating.clear()
         }
         jobs.forEach { it.cancel() }
-        sockets.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+        sockets.forEach { s -> scope.launch(ProxyDispatchers.network) { runCatching { s.close() } } }
     }
 
     suspend fun close() {
@@ -1294,13 +1312,13 @@ class TcpWarmPool(
         val now = monotonicMs()
         if ((idle[key]?.size ?: 0) >= 1) return
         if (refilling[key]?.isActive == true || now < (refillAfterMs[key] ?: 0L)) return
-        refilling[key] = scope.launch(Dispatchers.IO) { runRefill(key) }
+        refilling[key] = scope.launch(ProxyDispatchers.network) { runRefill(key) }
     }
 
     private fun scheduleRotationLocked(key: Pair<String, Int>) {
         if (config.poolSize <= 0 || !scope.isActive) return
         if (rotating[key]?.isActive == true) return
-        rotating[key] = scope.launch(Dispatchers.IO) { runRotate(key) }
+        rotating[key] = scope.launch(ProxyDispatchers.network) { runRotate(key) }
     }
 
     private suspend fun runRefill(key: Pair<String, Int>) {
@@ -1380,7 +1398,7 @@ class TcpWarmPool(
                     }
                     if (proxyIdle) {
                         if (kept.isEmpty()) {
-                            expired.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+                            expired.forEach { s -> scope.launch(ProxyDispatchers.network) { runCatching { s.close() } } }
                             return
                         }
                         val nextExp = kept.minOf { it.createdMs + TCP_POOL_MAX_AGE_MS }
@@ -1397,7 +1415,7 @@ class TcpWarmPool(
                         sleepMs = (wakeAt - monotonicMs()).coerceAtLeast(1_000L)
                     }
                 }
-                expired.forEach { s -> scope.launch(Dispatchers.IO) { runCatching { s.close() } } }
+                expired.forEach { s -> scope.launch(ProxyDispatchers.network) { runCatching { s.close() } } }
                 delay(sleepMs)
             }
         } finally {

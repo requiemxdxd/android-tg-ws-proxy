@@ -1,6 +1,5 @@
 package com.requiemsystems.tgwsproxy.core
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -38,11 +37,11 @@ class PlainClientStream(
     private val output: OutputStream = BufferedOutputStream(socket.getOutputStream(), bufferSize)
     private val writeLock = Any()
 
-    override suspend fun read(buf: ByteArray, offset: Int, len: Int): Int = withContext(Dispatchers.IO) {
+    override suspend fun read(buf: ByteArray, offset: Int, len: Int): Int = withContext(ProxyDispatchers.network) {
         input.read(buf, offset, len)
     }
 
-    override suspend fun readExactly(n: Int): ByteArray = withContext(Dispatchers.IO) {
+    override suspend fun readExactly(n: Int): ByteArray = withContext(ProxyDispatchers.network) {
         val out = ByteArray(n)
         var off = 0
         while (off < n) {
@@ -53,7 +52,7 @@ class PlainClientStream(
         out
     }
 
-    override suspend fun writeAll(data: ByteArray, offset: Int, len: Int) = withContext(Dispatchers.IO) {
+    override suspend fun writeAll(data: ByteArray, offset: Int, len: Int) = withContext(ProxyDispatchers.network) {
         synchronized(writeLock) {
             output.write(data, offset, len)
             output.flush()
@@ -335,7 +334,7 @@ object FakeTls {
     }
 
     suspend fun probeAppDataLen(domain: String, port: Int = 443, timeoutMs: Int = 5000): Int? =
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             try {
                 val raw = Socket()
                 raw.soTimeout = timeoutMs
@@ -440,7 +439,7 @@ object FakeTls {
         secret: ByteArray,
         maskingDomain: String,
         label: String
-    ): FakeTlsClientStream? = withContext(Dispatchers.IO) {
+    ): FakeTlsClientStream? = withContext(ProxyDispatchers.network) {
         val inp = BufferedInputStream(socket.getInputStream(), 65536)
         val out = BufferedOutputStream(socket.getOutputStream(), 65536)
 
@@ -499,7 +498,7 @@ object FakeTls {
         label: String
     ) = coroutineScope {
         val upstream = try {
-            withContext(Dispatchers.IO) {
+            withContext(ProxyDispatchers.network) {
                 Socket().apply {
                     connect(InetSocketAddress(domain, 443), 10_000)
                 }
@@ -516,7 +515,7 @@ object FakeTls {
                 upOut.write(initialData)
                 upOut.flush()
             }
-            val upJob = async(Dispatchers.IO) {
+            val upJob = async(ProxyDispatchers.network) {
                 runCatching {
                     val buf = ByteArray(16384)
                     while (true) {
@@ -528,7 +527,7 @@ object FakeTls {
                 }
                 runCatching { upSock.shutdownOutput() }
             }
-            val downJob = async(Dispatchers.IO) {
+            val downJob = async(ProxyDispatchers.network) {
                 runCatching {
                     val buf = ByteArray(16384)
                     while (true) {
@@ -573,7 +572,7 @@ class FakeTlsClientStream(
     private var recordRemaining = 0
     private val writeLock = Any()
 
-    override suspend fun read(buf: ByteArray, offset: Int, len: Int): Int = withContext(Dispatchers.IO) {
+    override suspend fun read(buf: ByteArray, offset: Int, len: Int): Int = withContext(ProxyDispatchers.network) {
         if (len == 0) return@withContext 0
         if (readPos < readLen) {
             val n = minOf(len, readLen - readPos)
@@ -593,7 +592,7 @@ class FakeTlsClientStream(
         len
     }
 
-    override suspend fun readExactly(n: Int): ByteArray = withContext(Dispatchers.IO) {
+    override suspend fun readExactly(n: Int): ByteArray = withContext(ProxyDispatchers.network) {
         val out = ByteArray(n)
         var off = 0
         while (off < n) {
@@ -604,7 +603,7 @@ class FakeTlsClientStream(
         out
     }
 
-    override suspend fun writeAll(data: ByteArray, offset: Int, len: Int) = withContext(Dispatchers.IO) {
+    override suspend fun writeAll(data: ByteArray, offset: Int, len: Int) = withContext(ProxyDispatchers.network) {
         val wrapped = FakeTls.wrapTlsRecord(data, offset, len)
         synchronized(writeLock) {
             output.write(wrapped)

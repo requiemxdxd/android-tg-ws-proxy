@@ -9,7 +9,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -71,6 +74,7 @@ import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.ReleaseUpdateInfo
 import com.requiemsystems.tgwsproxy.core.UpdateCheckOutcome
 import com.requiemsystems.tgwsproxy.ui.components.AppUpdateDialog
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveEase
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveFloatingNavBar
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveNavDestination
 import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
@@ -80,6 +84,7 @@ import com.requiemsystems.tgwsproxy.ui.screens.ProxyScreen
 import com.requiemsystems.tgwsproxy.ui.screens.SettingsScreen
 import com.requiemsystems.tgwsproxy.ui.theme.TgWsProxyTheme
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
 
@@ -213,7 +218,29 @@ private fun TgWsProxyApp(
     }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { destinations.size })
-    val selectedPage by remember { derivedStateOf { pagerState.currentPage } }
+    val selectedPage by remember { derivedStateOf { pagerState.targetPage } }
+    val pagerJumpAlpha = remember { Animatable(1f) }
+    val navigateToTab: (Int) -> Unit = { target ->
+        if (target != pagerState.currentPage) {
+            scope.launch {
+                val jumpDistance = abs(target - pagerState.currentPage)
+                if (jumpDistance > 1) {
+                    // Instant jump skips intermediate tabs (no flashing Settings/Logs or sweeping pill)
+                    pagerJumpAlpha.snapTo(0.80f)
+                    pagerState.scrollToPage(target)
+                    pagerJumpAlpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 150, easing = ExpressiveEase)
+                    )
+                } else {
+                    pagerState.animateScrollToPage(
+                        page = target,
+                        animationSpec = spring(dampingRatio = 0.88f, stiffness = 480f)
+                    )
+                }
+            }
+        }
+    }
     val requestBatteryExemption = remember(context) {
         {
             suppressNextStartCheck = true
@@ -256,14 +283,7 @@ private fun TgWsProxyApp(
                             destinations.forEachIndexed { idx, dest ->
                                 NavigationRailItem(
                                     selected = selectedPage == idx,
-                                    onClick = {
-                                        scope.launch {
-                                            pagerState.animateScrollToPage(
-                                                page = idx,
-                                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
-                                            )
-                                        }
-                                    },
+                                    onClick = { navigateToTab(idx) },
                                     icon = { Icon(dest.icon, contentDescription = null) },
                                     label = { Text(dest.label) }
                                 )
@@ -282,6 +302,7 @@ private fun TgWsProxyApp(
                             beyondViewportPageCount = 3,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .graphicsLayer { alpha = pagerJumpAlpha.value }
                                 .then(if (useNavRail) Modifier.widthIn(max = 680.dp) else Modifier)
                         ) { page ->
                             when (page) {
@@ -311,34 +332,41 @@ private fun TgWsProxyApp(
                     }
                 }
 
-                // Soft feathered scrim beneath status bar (no hard horizontal clipping line)
+                // Solid status bar protection + silky feathered fade right beneath status bar
                 if (safeTop > 0.dp) {
+                    val fadeHeight = 24.dp
+                    val totalHeight = safeTop + fadeHeight
+                    val solidStop = (safeTop / totalHeight).coerceIn(0.4f, 0.9f)
+                    val midStop = solidStop + (1f - solidStop) * 0.45f
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(safeTop + 16.dp)
+                            .height(totalHeight)
                             .background(
                                 Brush.verticalGradient(
-                                    0f to cs.background.copy(alpha = 0.90f),
-                                    0.6f to cs.background.copy(alpha = 0.55f),
+                                    0f to cs.background,
+                                    solidStop to cs.background,
+                                    midStop to cs.background.copy(alpha = 0.65f),
                                     1f to Color.Transparent
                                 )
                             )
                     )
                 }
 
-                // Fully floating bottom pill overlaid over scrolling content (no reserved opaque strip)
+                // Fully floating bottom pill with soft scrim underneath so scrolled cards never clash with gesture bar
                 if (!useNavRail) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(safeBottom + 64.dp)
+                            .height(safeBottom + 88.dp)
                             .background(
                                 Brush.verticalGradient(
                                     0f to Color.Transparent,
-                                    1f to cs.background.copy(alpha = 0.72f)
+                                    0.45f to cs.background.copy(alpha = 0.80f),
+                                    0.82f to cs.background,
+                                    1f to cs.background
                                 )
                             )
                     )
@@ -348,14 +376,7 @@ private fun TgWsProxyApp(
                         pagerPosition = {
                             pagerState.currentPage + pagerState.currentPageOffsetFraction
                         },
-                        onSelect = { target ->
-                            scope.launch {
-                                pagerState.animateScrollToPage(
-                                    page = target,
-                                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
-                                )
-                            }
-                        },
+                        onSelect = navigateToTab,
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 }

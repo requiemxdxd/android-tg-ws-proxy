@@ -13,6 +13,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class ProxyTileService : TileService() {
@@ -24,12 +26,15 @@ class ProxyTileService : TileService() {
         super.onStartListening()
         listenJob?.cancel()
         listenJob = scope.launch {
-            combine(ProxyService.isRunning, ProxyService.liveMetrics) { running, metrics ->
-                running to metrics
-            }.collectLatest { (isRunning, metrics) ->
+            val activePortFlow = ProxyService.liveMetrics
+                .map { it.activePort }
+                .distinctUntilChanged()
+            combine(ProxyService.isRunning, activePortFlow) { running, port ->
+                running to port
+            }.collectLatest { (isRunning, port) ->
                 renderTile(
                     overrideState = if (isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE,
-                    activePort = metrics.activePort
+                    activePort = port
                 )
             }
         }

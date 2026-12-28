@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -571,18 +572,28 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = cs.onSurfaceVariant
                     )
-                    val palettes = listOf(
-                        Triple("indigo", stringResource(R.string.palette_indigo), PalettePreviewColors.indigo),
-                        Triple("ocean", stringResource(R.string.palette_ocean), PalettePreviewColors.ocean),
-                        Triple("teal", stringResource(R.string.palette_teal), PalettePreviewColors.teal),
-                        Triple("forest", stringResource(R.string.palette_forest), PalettePreviewColors.forest),
-                        Triple("violet", stringResource(R.string.palette_violet), PalettePreviewColors.violet),
-                        Triple("plum", stringResource(R.string.palette_plum), PalettePreviewColors.plum),
-                        Triple("crimson", stringResource(R.string.palette_crimson), PalettePreviewColors.crimson),
-                        Triple("espresso", stringResource(R.string.palette_espresso), PalettePreviewColors.espresso)
-                    )
+                    val pIndigo = stringResource(R.string.palette_indigo)
+                    val pOcean = stringResource(R.string.palette_ocean)
+                    val pTeal = stringResource(R.string.palette_teal)
+                    val pForest = stringResource(R.string.palette_forest)
+                    val pViolet = stringResource(R.string.palette_violet)
+                    val pPlum = stringResource(R.string.palette_plum)
+                    val pCrimson = stringResource(R.string.palette_crimson)
+                    val pEspresso = stringResource(R.string.palette_espresso)
+                    val paletteRows = remember(pIndigo, pOcean, pTeal, pForest, pViolet, pPlum, pCrimson, pEspresso) {
+                        listOf(
+                            Triple("indigo", pIndigo, PalettePreviewColors.indigo),
+                            Triple("ocean", pOcean, PalettePreviewColors.ocean),
+                            Triple("teal", pTeal, PalettePreviewColors.teal),
+                            Triple("forest", pForest, PalettePreviewColors.forest),
+                            Triple("violet", pViolet, PalettePreviewColors.violet),
+                            Triple("plum", pPlum, PalettePreviewColors.plum),
+                            Triple("crimson", pCrimson, PalettePreviewColors.crimson),
+                            Triple("espresso", pEspresso, PalettePreviewColors.espresso)
+                        ).chunked(4)
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        palettes.chunked(4).forEach { rowPalettes ->
+                        paletteRows.forEach { rowPalettes ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -657,6 +668,8 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)

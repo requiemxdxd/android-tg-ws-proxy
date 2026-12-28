@@ -14,8 +14,6 @@
     <string name="status_disconnected">Остановлен</string>
     <string name="action_start">Запустить</string>
     <string name="action_stop">Остановить</string>
-    <string name="tap_to_start">Локальный MTProto-мост на порту %1$d</string>
-    <string name="tap_to_stop">Слушает %1$s:%2$d</string>
     <string name="apply_in_telegram">Подключить в Telegram</string>
     <string name="connect_options_title">Ссылка для Telegram</string>
     <string name="connect_options_subtitle">Выберите способ открытия локального прокси или скопируйте ссылку</string>
@@ -42,6 +40,9 @@
     <string name="diagnostics_running">Проверка маршрутов</string>
     <string name="diagnostics_rerun">Повторить</string>
     <string name="diagnostics_close">Закрыть</string>
+    <string name="diagnostics_best_route">Рабочий маршрут: %1$s · %2$d ms</string>
+    <string name="diagnostics_none_working">Ни один из проверенных маршрутов не ответил</string>
+    <string name="diagnostics_isp_blocked_hint">Недоступные порты/IP ограничены провайдером — трафик автоматически идёт через %1$s</string>
 
     <!-- Батарея -->
     <string name="battery_opt_title">Работа в фоне</string>
@@ -129,56 +130,33 @@
     <!-- О приложении -->
     <string name="about_title">О приложении</string>
     <string name="about_hero_desc">Локальный MTProto WebSocket и HTTP/2 мост для Telegram на Android. Чистое Kotlin-ядро без сторонних рантаймов.</string>
-    <string name="about_actions">Диагностика и справка</string>
     <string name="about_project">О проекте</string>
     <string name="about_author_label">Автор форка</string>
-    <string name="about_author_subtitle">requiemsystems · github.com/requiemxdxd</string>
     <string name="about_repo_label">Репозиторий на GitHub</string>
-    <string name="about_repo_subtitle">github.com/requiemxdxd/android-tg-ws-proxy</string>
     <string name="about_discussions_label">Обсуждения (Discussions)</string>
-    <string name="about_discussions_subtitle">Вопросы по провайдерам, идеи и обмен опытом</string>
     <string name="about_discussions_subtitle_short">Вопросы по провайдерам и идеи</string>
     <string name="about_core_label">Ядро</string>
-    <string name="about_core_subtitle">github.com/Flowseal/tg-ws-proxy</string>
     <string name="auto_check_updates_title">Автопроверка обновлений</string>
     <string name="auto_check_updates_subtitle">Проверять новые релизы на GitHub при каждом входе</string>
-    <string name="check_updates">Проверить обновления</string>
     <string name="check_updates_short">Обновления</string>
     <string name="check_updates_short_checking">Поиск…</string>
     <string name="check_updates_short_found">Новая v%1$s</string>
     <string name="changelog_short_btn">Что нового</string>
-    <string name="check_updates_current">Установлена v%1$s</string>
-    <string name="check_updates_checking">Поиск релизов на GitHub…</string>
-    <string name="check_updates_found">Доступно обновление v%1$s</string>
     <string name="update_available_title">Доступно обновление</string>
     <string name="update_apk_size">Размер APK: %1$s</string>
-    <string name="update_downloading">Скачивание APK…</string>
-    <string name="update_permission_hint">Разрешите установку приложений из этого источника в настройках Android и вернитесь назад</string>
-    <string name="update_ready_hint">APK загружен и готов к установке</string>
-    <string name="update_error_fmt">Ошибка: %1$s</string>
     <string name="update_now">Обновить</string>
-    <string name="update_cancel">Отмена</string>
-    <string name="update_allow_install">Разрешить</string>
-    <string name="update_install">Установить</string>
-    <string name="update_open_github">GitHub</string>
     <string name="update_later">Позже</string>
     <string name="update_up_to_date">Установлена последняя версия</string>
     <string name="update_check_failed">Не удалось проверить обновления: %1$s</string>
-    <string name="update_install_failed">Не удалось запустить установщик APK</string>
-    <string name="build_report">Скопировать диагностический отчёт</string>
-    <string name="build_report_subtitle">Устройство, настройки и последние ошибки</string>
     <string name="build_report_short">Отчёт</string>
     <string name="build_report_short_sub">Скопировать</string>
     <string name="report_copied">Отчёт скопирован</string>
-    <string name="report_problem">Сообщить о проблеме</string>
-    <string name="report_problem_subtitle">Открыть GitHub Issue с моделью телефона и версией Android</string>
     <string name="report_problem_short">Баг-репорт</string>
     <string name="report_problem_short_sub">GitHub Issue</string>
     <string name="changelog_dialog_title">Список изменений</string>
     <string name="changelog_all_releases">Все релизы</string>
-    <string name="current_version_changelog">## Редизайн интерфейса\n- **Полный редизайн в стиле Material 3:** чистые тональные поверхности без лишних рамок, единая сетка отступов `4dp / 8dp` и аккуратная типографика.\n- **Морфинг форм и анимации:** неактивные элементы — круглые, активные — скруглённый квадрат; пружинная физика отклика и плавный свайп вкладок `1:1` без подёргиваний.\n- **Настоящий edge-to-edge:** полностью плавающая полупрозрачная нижняя панель и свободная прокрутка контента без жёстких срезов сверху и снизу.\n- **Обновлённые экраны:** компактная панель подключения Telegram, разгруженный раздел «Инфо», крупное структурированное окно списка изменений и `NavigationRail` на планшетах.\n- **Новая иконка приложения:** минималистичная `Outline Arc` в нейтральном стиле Material 3 с полной поддержкой тематических иконок Android 13+.\n\n## Медиа и стабильность\n- **Отправка без зависаний:** убрана взаимная блокировка записи и добавлен сторожевой контроль сокетов — зависшая загрузка сбрасывается за 10–12с и мгновенно переподключается.\n- **Ускорение медиа:** увеличены буферы потоков и HTTP/2 (`128–256 КБ`), добавлена склейка кадров при отправке, расширены лимиты `CF H2` (12 потоков / 12 МБ), а потоки видео распределяются сразу по нескольким доменам Cloudflare.\n- **Умный карантин и чистые пулы:** если прямой `WS Pool` режется провайдером, трафик автоматически уходит на Cloudflare; протухшие сокеты отсеиваются до выдачи клиенту.\n- **Стабильный HTTP/2:** ускоренные таймауты (18–26с), ротация зависших загрузок, фильтр `HTML-404` и защита от серии `-404`.\n\n## Подбор маршрутов\n- **Параллельная проверка + гонка:** домены Cloudflare и режимы TLS Split тестируются одновременно волнами с сохранением гонки Happy Eyeballs — без ожидания в очереди.\n- **Быстрый старт:** на рабочем `CF 443` подбор завершается за ~0.6с, а при блокировке порта 443 фиксируется `CF WS 80` без повторных подвисаний.\n\n## Автоматизация\n- **MacroDroid и Tasker:** поддержка Broadcast Intent — команды `START`, `STOP`, `TOGGLE` и `RESTART` для автозапуска вместе с Telegram (за идею спасибо `@faliner`).</string>
+    <string name="current_version_changelog">## Стабильность и ядро\n- **Защита от полного зависания приложения:** сетевой I/O и управление сервисом вынесены из общего `Dispatchers.IO` в отдельные пулы `ProxyDispatchers` — при высокой нагрузке кнопка питания, фильтры логов и проверка обновлений больше не фризятся.\n- **Защита от спама битых handshake:** фоновые переподключения со старым секретом больше не отбирают активные слоты, не вымывают логи и троттлятся через паузу `delay(1s)` без занятия потоков.\n- **Исправление остановки и перезапуска:** разделены быстрое прерывание `abortImmediately()` и полная очистка пулов в `stop()`, добавлен учёт `latestStartId` при быстром Стоп → Старт.\n- **Стабильность медиа:** `isBulkUpload` срабатывает только при реальной отдаче `≥ 32 КБ` (без ложных сбросов здоровых `DC2m`-сокетов), фоновый прогрев `CF WsPool` стал мягче (2 слота, таймауты `2.8–4.0с`), а автоподбор восстанавливается при пробуждении после оффлайна.\n- **Совместимость API 24+:** убран вызов `java.util.Base64` (Android Lint: `0` ошибок).\n\n## Интерфейс и темы\n- **Светлая тема и контраст Material You:** приглушён ослепляющий белый фон в светлой теме, усилено разделение карточек, плиток и акцентов Material You в обеих темах.\n- **Концентричные переключатели и чистая навигация:** поправлены углы в сегментированных переключателях (`Приложение / Ссылка`, `0/2/4/6`, `TLS Split`, `Тема`), убрана светлая полоска тени под нижней плавающей панелью.\n- **Плавные анимации без рывков:** фиксированная высота карточки питания, синхронный переход кнопки/точки/текста, защита от залипания `isStopping`, мгновенный прыжок `Инфо ↔ Прокси` с лёгким `fade` (без мелькания средних вкладок) и сплошной верхний scrim под статус-баром.\n- **Улучшенные нижние шторки:** добавлен `navigationBarsPadding()` во все шторки, прокрутка в диагностике маршрутов и `imePadding()` в ручной таблице DC IP.</string>
     <string name="help_title">Как работает маршрутизация</string>
-    <string name="help_subtitle">Прямой пул WS, Cloudflare HTTP/2 для медиа и резервный порт 80</string>
     <string name="help_subtitle_short">WS Pool, Cloudflare H2 и порт 80</string>
     <string name="understood">Готово</string>
 

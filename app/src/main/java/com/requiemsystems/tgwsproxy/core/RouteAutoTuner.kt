@@ -2,7 +2,6 @@ package com.requiemsystems.tgwsproxy.core
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -110,7 +109,7 @@ class RouteAutoTuner(
             return
         }
 
-        currentJob = scope.launch(Dispatchers.IO) {
+        currentJob = scope.launch(ProxyDispatchers.network) {
             try {
                 runExpressBenchmark(reason)
             } catch (_: Throwable) {
@@ -228,7 +227,7 @@ class RouteAutoTuner(
         val cfTlsDeferreds = if (!config.disableSecure) {
             if (isAuto) {
                 val plainTasks = benchDomains.map { domain ->
-                    async(Dispatchers.IO) {
+                    async(ProxyDispatchers.network) {
                         try {
                             probeCfWs(domain, secure = true, mode = TlsSplitMode.OFF)?.also {
                                 firstPlainTls.complete(Unit)
@@ -239,7 +238,7 @@ class RouteAutoTuner(
                     }
                 }
                 val recTasks = benchDomains.map { domain ->
-                    async(Dispatchers.IO) {
+                    async(ProxyDispatchers.network) {
                         try {
                             probeCfWs(domain, secure = true, mode = TlsSplitMode.TLS_RECORD)?.also {
                                 firstSplitTls.complete(Unit)
@@ -251,7 +250,7 @@ class RouteAutoTuner(
                 }
                 val otherSplitTasks = splitBenchDomains.flatMap { domain ->
                     listOf(TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { mode ->
-                        async(Dispatchers.IO) {
+                        async(ProxyDispatchers.network) {
                             try {
                                 probeCfWs(domain, secure = true, mode = mode)?.also {
                                     firstSplitTls.complete(Unit)
@@ -265,7 +264,7 @@ class RouteAutoTuner(
                 plainTasks + recTasks + otherSplitTasks
             } else {
                 benchDomains.map { domain ->
-                    async(Dispatchers.IO) {
+                    async(ProxyDispatchers.network) {
                         try {
                             probeCfWs(domain, secure = true, mode = manualSplit)?.also {
                                 firstPlainTls.complete(Unit)
@@ -281,7 +280,7 @@ class RouteAutoTuner(
         }
 
         val cfHttp80Deferreds = benchDomains.map { domain ->
-            async(Dispatchers.IO) {
+            async(ProxyDispatchers.network) {
                 try {
                     probeCfWs(domain, secure = false, mode = TlsSplitMode.OFF)?.also {
                         firstHttp80.complete(Unit)
@@ -291,7 +290,7 @@ class RouteAutoTuner(
                 }
             }
         }
-        val tcpDeferred = async(Dispatchers.IO) {
+        val tcpDeferred = async(ProxyDispatchers.network) {
             probeDirectTcp()?.also { tcpHitSignal.complete(Unit) }
         }
 
@@ -300,7 +299,7 @@ class RouteAutoTuner(
         // - TLS Split hit -> brief grace window for plain TLS to catch up -> cancel losers
         // - All TLS failed + HTTP 80 hit -> brief grace window to rank port-80 domains -> cancel TCP
         // - All CF failed + Direct TCP hit -> finish immediately
-        val earlyStopJob = launch(Dispatchers.IO) {
+        val earlyStopJob = launch(ProxyDispatchers.network) {
             val trigger = select<String> {
                 if (cfTlsDeferreds.isNotEmpty()) {
                     firstPlainTls.onAwait { "plain" }
@@ -412,7 +411,7 @@ class RouteAutoTuner(
         mode: TlsSplitMode,
         timeoutMs: Long = PROBE_TIMEOUT_MS
     ): CfProbeHit? =
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             val host = "kws2.$domain"
             val started = System.nanoTime()
             try {
@@ -433,7 +432,7 @@ class RouteAutoTuner(
             }
         }
 
-    private suspend fun probeDirectTcp(): Long? = withContext(Dispatchers.IO) {
+    private suspend fun probeDirectTcp(): Long? = withContext(ProxyDispatchers.network) {
         val ip = ProxyConstants.DC_DEFAULT_IPS[2] ?: "149.154.167.51"
         val started = System.nanoTime()
         try {

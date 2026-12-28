@@ -2,7 +2,6 @@ package com.requiemsystems.tgwsproxy.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
@@ -223,7 +222,7 @@ class CfH2Pool(
                 clientStream.writeAll(enc)
             }
 
-            val uploadJob = launch(Dispatchers.IO) {
+            val uploadJob = launch(ProxyDispatchers.network) {
                 try {
                     while (isActive) {
                         val (body, quick) = readPacket(clientStream, ctx.cltDec, protoTag)
@@ -237,7 +236,7 @@ class CfH2Pool(
                 }
             }
 
-            val downloadJob = launch(Dispatchers.IO) {
+            val downloadJob = launch(ProxyDispatchers.network) {
                 try {
                     while (isActive) {
                         val replyBody = channel.receive()
@@ -258,7 +257,7 @@ class CfH2Pool(
                 }
             }
 
-            val recoverJob = launch(Dispatchers.IO) {
+            val recoverJob = launch(ProxyDispatchers.network) {
                 try {
                     channel.recoverLoop()
                 } catch (_: CancellationException) {
@@ -373,7 +372,7 @@ class CfH2Pool(
         setupRetryAfterMs.clear()
         globalSetupRetryAfterMs = 0L
         consecutiveSetupTimeouts.set(0)
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             runCatching { sharedConnectionPool.evictAll() }
         }
     }
@@ -389,7 +388,7 @@ class CfH2Pool(
                 lane.close()
             }
         }
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             runCatching { sharedConnectionPool.evictAll() }
         }
     }
@@ -402,7 +401,7 @@ class CfH2Pool(
     fun warmup(scope: CoroutineScope, dcs: IntArray = intArrayOf(2, 4)) {
         if (closed.get() || !CfWebSocket.cfPrefersTls() || CfWebSocket.isCfInGlobalCooldown()) return
         for (dc in dcs) {
-            scope.launch(Dispatchers.IO) {
+            scope.launch(ProxyDispatchers.network) {
                 warmDcLane(dc)
             }
         }
@@ -529,7 +528,7 @@ class CfH2Pool(
             lane.channels.toList().forEach { ch -> ch.close() }
             lane.close()
         }
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             runCatching { activeClient.dispatcher.cancelAll() }
             runCatching { sharedConnectionPool.evictAll() }
         }
@@ -543,7 +542,7 @@ class CfH2Pool(
             lane.channels.toList().forEach { ch -> ch.close() }
             lane.close()
         }
-        withContext(Dispatchers.IO) {
+        withContext(ProxyDispatchers.network) {
             runCatching { activeClient.dispatcher.cancelAll() }
             runCatching { sharedConnectionPool.evictAll() }
         }
@@ -733,7 +732,7 @@ class CfH2Pool(
             val replayed: Boolean get() = lastAttemptMs > 0L || attempts > 0
         }
 
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val scope = CoroutineScope(SupervisorJob() + ProxyDispatchers.network)
         private val stateMutex = Mutex()
         private val sendMutex = Mutex()
         private val capacityChanged = Channel<Unit>(Channel.CONFLATED)

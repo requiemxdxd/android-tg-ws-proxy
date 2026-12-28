@@ -3,7 +3,6 @@ package com.requiemsystems.tgwsproxy.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -168,7 +167,7 @@ class CfDomainManager(
         }
         balancer.updateDomainsList(initial)
 
-        refreshJob = scope.launch(Dispatchers.IO) {
+        refreshJob = scope.launch(ProxyDispatchers.network) {
             refreshOnce()
             while (isActive) {
                 delay(3_600_000L)
@@ -182,7 +181,7 @@ class CfDomainManager(
         refreshJob = null
     }
 
-    private suspend fun refreshOnce() = withContext(Dispatchers.IO) {
+    private suspend fun refreshOnce() = withContext(ProxyDispatchers.network) {
         val fetched = fetchRemoteDomainList()
         val pool = ProxyConstants.normalizeDomainPool(fetched)
         if (pool.size >= ProxyConstants.CFPROXY_MIN_VALID_DOMAINS) {
@@ -252,7 +251,7 @@ object CfWebSocket {
     private const val PARALLEL_WAVE_SIZE = 3
     private const val WAVE_STAGGER_MS = 120L
     private const val PORT80_HEDGE_STAGGER_MS = 280L
-    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(1_800L, 2_000L, 2_500L, 3_500L)
+    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(2_800L, 3_200L, 3_500L, 4_000L)
 
     private val cfTimeoutUntil = ConcurrentHashMap<Pair<String, Boolean>, Long>()
     private val tlsSuccessCount = AtomicInteger(0)
@@ -386,17 +385,19 @@ object CfWebSocket {
         path: String = ProxyConstants.WS_PATH,
         timeoutMs: Long = 10_000L,
         bufferSize: Int = 256 * 1024,
-        tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
+        tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF,
+        waveSize: Int = PARALLEL_WAVE_SIZE
     ): Pair<RawWebSocket, String>? {
         if (candidates.isEmpty()) return null
         currentCoroutineContext().ensureActive()
 
+        val effectiveWaveSize = waveSize.coerceIn(1, PARALLEL_WAVE_SIZE)
         val effectiveSecure = secure && !isCfTlsBlocked()
         val tlsFirst = effectiveSecure && cfPrefersTls()
         val tlsConfirmed = tlsSuccessCount.get() > 0 && consecutiveTlsTimeouts.get() == 0
 
-        // Build prioritized attempt list: wave 1 tests top 3 domains in parallel (plus a staggered
-        // port-80 hedge when TLS hasn't been confirmed yet); wave 2 tests remaining domains in parallel.
+        // Build prioritized attempt list: wave 1 tests top domains in parallel (plus a staggered
+        // port-80 hedge when TLS hasn't been confirmed yet); wave 2 tests remaining domains.
         val filtered = ArrayList<Pair<String, String>>(candidates.size)
         val now = nowMonotonicMs()
         for (pair in candidates) {
@@ -405,10 +406,10 @@ object CfWebSocket {
             if (retryAt != null && now < retryAt) continue
             filtered.add(pair)
         }
-        val pool = if (filtered.isNotEmpty()) filtered else candidates.take(PARALLEL_WAVE_SIZE)
+        val pool = if (filtered.isNotEmpty()) filtered else candidates.take(effectiveWaveSize)
 
         val waves = ArrayList<List<AttemptSpec>>(2)
-        val wave1Domains = pool.take(PARALLEL_WAVE_SIZE)
+        val wave1Domains = pool.take(effectiveWaveSize)
         val wave1 = ArrayList<AttemptSpec>(wave1Domains.size + 1)
         wave1Domains.forEachIndexed { idx, (name, host) ->
             wave1.add(AttemptSpec(name, host, useTls = tlsFirst, staggerMs = idx * WAVE_STAGGER_MS))
@@ -422,7 +423,7 @@ object CfWebSocket {
         }
         waves.add(wave1)
 
-        val remainingDomains = pool.drop(PARALLEL_WAVE_SIZE).take(PARALLEL_WAVE_SIZE)
+        val remainingDomains = pool.drop(effectiveWaveSize).take(effectiveWaveSize)
         if (remainingDomains.isNotEmpty()) {
             val altTls = if (effectiveSecure) !tlsFirst else false
             waves.add(
@@ -472,7 +473,7 @@ object CfWebSocket {
         val jobs = ArrayList<Job>(wave.size)
 
         for (spec in wave) {
-            val job = launch(Dispatchers.IO) {
+            val job = launch(ProxyDispatchers.network) {
                 if (spec.staggerMs > 0L) {
                     delay(spec.staggerMs)
                 }

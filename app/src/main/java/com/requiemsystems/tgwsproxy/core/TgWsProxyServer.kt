@@ -29,6 +29,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -43,10 +44,15 @@ class TgWsProxyServer(
 
     companion object {
         private const val LISTENER_RESTART_DELAY_MS = 1_000L
-        private const val BAD_HANDSHAKE_DRAIN_TIMEOUT_MS = 10_000L
-        private const val BAD_HANDSHAKE_DRAIN_LIMIT = 64 * 1024
+        private const val MAX_ACTIVE_CLIENTS = 128
+        private const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
+        private const val BAD_HANDSHAKE_THROTTLE_MS = 1_000L
+        private const val MAX_THROTTLED_BAD_HANDSHAKES = 16
+        private const val BAD_HANDSHAKE_DEBUG_INTERVAL_MS = 30_000L
         private const val TCP_BACKOFF_INITIAL_MS = 15_000L
         private const val TCP_BACKOFF_MAX_MS = 60_000L
+        private const val TCP_BACKOFF_BLOCKED_INITIAL_MS = 45_000L
+        private const val TCP_BACKOFF_BLOCKED_MAX_MS = 180_000L
         private const val HAPPY_EYEBALLS_DELAY_MS = 2_000L
 
         // Screen-aware Idle Mode & Event-Driven Anti-Freeze Watchdog thresholds
@@ -81,7 +87,7 @@ class TgWsProxyServer(
     private val balancer = CfBalancer()
     private val domainManager = CfDomainManager(balancer, config.cacheDir)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + ProxyDispatchers.network)
     private var wsPool: WsPool? = null
     private var cfWorkerPool: CfWorkerPool? = null
     private var cfWsPool: CfWsPool? = null
@@ -102,11 +108,14 @@ class TgWsProxyServer(
     private val zombieStallCount = AtomicInteger(0)
     private val zombieStallWindowStartMs = AtomicLong(0L)
     private val mediaDomainCursor = AtomicInteger(0)
+    private val badHandshakeThrottled = AtomicInteger(0)
+    private val lastBadHandshakeDebugMonoMs = AtomicLong(0L)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
     private var stopping = false
+    private val stopped = AtomicBoolean(false)
     private var acceptJob: Job? = null
 
     private val activeClientSockets: MutableSet<Socket> =
@@ -152,7 +161,7 @@ class TgWsProxyServer(
         val offAt = monoMs()
         lastSubstantiveTrafficMonoMs.compareAndSet(0L, offAt)
         screenOffSleepJob?.cancel()
-        screenOffSleepJob = scope.launch(Dispatchers.IO) {
+        screenOffSleepJob = scope.launch(ProxyDispatchers.network) {
             while (isActive && !stopping && !screenOn) {
                 val lastReal = maxOf(offAt, lastSubstantiveTrafficMonoMs.get())
                 val idleFor = monoMs() - lastReal
@@ -201,6 +210,9 @@ class TgWsProxyServer(
             }
         } else {
             tcpWarmPool?.warmupDcs(intArrayOf(2, 4))
+        }
+        if (autoTuner?.summary == null) {
+            autoTuner?.scheduleProbe("wakeup-recover", force = false)
         }
     }
 
@@ -259,12 +271,12 @@ class TgWsProxyServer(
             cfWorkerPool?.flushIdleOnWakeup()
             tcpWarmPool?.flushIdleOnWakeup()
         }
-        if (triggerAutoProbe) {
+        if (triggerAutoProbe || autoTuner?.summary == null) {
             autoTuner?.scheduleProbe(probeReason, force = false)
         }
     }
 
-    suspend fun start() = withContext(Dispatchers.IO) {
+    suspend fun start() = withContext(ProxyDispatchers.network) {
         ProxyLogger.verbose.set(config.verbose)
         stats.reset()
         tcpFailures.clear()
@@ -421,8 +433,19 @@ class TgWsProxyServer(
         autoTuner?.scheduleProbe("network", force = true)
     }
 
-    suspend fun stop() = withContext(Dispatchers.IO) {
-        if (stopping) return@withContext
+    /**
+     * Non-blocking emergency abort called immediately on ACTION_STOP so active sockets
+     * and accept loop unblock in < 1 ms even if cleanup coroutines are still running.
+     */
+    fun abortImmediately() {
+        stopping = true
+        runCatching { serverSocket?.close() }
+        val clients = activeClientSockets.toList()
+        clients.forEach { runCatching { it.close() } }
+    }
+
+    suspend fun stop() = withContext(ProxyDispatchers.network) {
+        if (!stopped.compareAndSet(false, true)) return@withContext
         stopping = true
         ProxyLogger.info("Остановка прокси-сервера...", essential = true)
 
@@ -480,10 +503,15 @@ class TgWsProxyServer(
             }
 
             val client = try {
-                withContext(Dispatchers.IO) { srv.accept() }
+                withContext(ProxyDispatchers.network) { srv.accept() }
             } catch (e: IOException) {
                 if (stopping) break
                 delay(200L)
+                continue
+            }
+
+            if (stats.connectionsActive.get() >= MAX_ACTIVE_CLIENTS) {
+                runCatching { client.close() }
                 continue
             }
 
@@ -503,75 +531,75 @@ class TgWsProxyServer(
         socket: Socket,
         secretBytes: ByteArray,
         initialLabel: String
-    ): Pair<ByteArray, ClientStream>? = withContext(Dispatchers.IO) {
-        var label = initialLabel
-        val rawIn = socket.getInputStream()
-
-        if (config.proxyProtocol) {
-            val line = withTimeout(10_000L) { readAsciiLine(rawIn, 128) } ?: return@withContext null
-            val text = line.trim()
-            if (text.startsWith("PROXY ")) {
-                val parts = text.split(Regex("\\s+"))
-                if (parts.size >= 6) {
-                    label = "${parts[2]}:${parts[4]}"
-                }
+    ): Pair<ByteArray, ClientStream>? = withContext(ProxyDispatchers.network) {
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { socket.close() }
             }
         }
+        try {
+            var label = initialLabel
+            val rawIn = socket.getInputStream()
 
-        val firstByteArr = ByteArray(1)
-        val n = withTimeout(10_000L) { rawIn.read(firstByteArr) }
-        if (n <= 0) return@withContext null
-        val firstByte = firstByteArr[0]
-        val masking = config.fakeTlsDomain.trim()
-
-        if (masking.isNotEmpty()) {
-            if ((firstByte.toInt() and 0xFF) == FakeTls.TLS_RECORD_HANDSHAKE) {
-                val tlsStream = FakeTls.handleServerHandshake(socket, firstByte, secretBytes, masking, label)
-                    ?: return@withContext null
-                val handshake = withTimeout(10_000L) {
-                    tlsStream.readExactly(ProxyConstants.HANDSHAKE_LEN)
+            if (config.proxyProtocol) {
+                val line = withTimeout(10_000L) { readAsciiLine(rawIn, 128) } ?: return@withContext null
+                val text = line.trim()
+                if (text.startsWith("PROXY ")) {
+                    val parts = text.split(Regex("\\s+"))
+                    if (parts.size >= 6) {
+                        label = "${parts[2]}:${parts[4]}"
+                    }
                 }
-                return@withContext handshake to tlsStream
-            } else {
-                val redirect = "HTTP/1.1 301 Moved Permanently\r\n" +
-                    "Location: https://$masking/\r\n" +
-                    "Content-Length: 0\r\n" +
-                    "Connection: close\r\n\r\n"
-                runCatching {
-                    socket.getOutputStream().write(redirect.toByteArray(Charsets.US_ASCII))
-                    socket.getOutputStream().flush()
-                }
-                return@withContext null
             }
-        }
 
-        val stream = PlainClientStream(socket, label, maxOf(STREAM_IO_BUFFER_BYTES, config.bufferSize))
-        val rest = withTimeout(10_000L) {
-            stream.readExactly(ProxyConstants.HANDSHAKE_LEN - 1)
-        }
-        val handshake = ByteArray(ProxyConstants.HANDSHAKE_LEN)
-        handshake[0] = firstByte
-        System.arraycopy(rest, 0, handshake, 1, rest.size)
-        handshake to stream
-    }
+            val firstByteArr = ByteArray(1)
+            val n = withTimeout(10_000L) { rawIn.read(firstByteArr) }
+            if (n <= 0) return@withContext null
+            val firstByte = firstByteArr[0]
+            val masking = config.fakeTlsDomain.trim()
 
-    private suspend fun drainBadHandshake(stream: ClientStream) {
-        var remaining = BAD_HANDSHAKE_DRAIN_LIMIT
-        val buf = ByteArray(4096)
-        while (remaining > 0) {
-            val n = stream.read(buf, 0, min(buf.size, remaining))
-            if (n <= 0) break
-            remaining -= n
+            if (masking.isNotEmpty()) {
+                if ((firstByte.toInt() and 0xFF) == FakeTls.TLS_RECORD_HANDSHAKE) {
+                    val tlsStream = FakeTls.handleServerHandshake(socket, firstByte, secretBytes, masking, label)
+                        ?: return@withContext null
+                    val handshake = withTimeout(10_000L) {
+                        tlsStream.readExactly(ProxyConstants.HANDSHAKE_LEN)
+                    }
+                    return@withContext handshake to tlsStream
+                } else {
+                    val redirect = "HTTP/1.1 301 Moved Permanently\r\n" +
+                        "Location: https://$masking/\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n"
+                    runCatching {
+                        socket.getOutputStream().write(redirect.toByteArray(Charsets.US_ASCII))
+                        socket.getOutputStream().flush()
+                    }
+                    return@withContext null
+                }
+            }
+
+            val stream = PlainClientStream(socket, label, maxOf(STREAM_IO_BUFFER_BYTES, config.bufferSize))
+            val rest = withTimeout(10_000L) {
+                stream.readExactly(ProxyConstants.HANDSHAKE_LEN - 1)
+            }
+            val handshake = ByteArray(ProxyConstants.HANDSHAKE_LEN)
+            handshake[0] = firstByte
+            System.arraycopy(rest, 0, handshake, 1, rest.size)
+            handshake to stream
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
     private suspend fun handleClient(socket: Socket, secretBytes: ByteArray) {
         stats.connectionsTotal.incrementAndGet()
         stats.connectionsActive.incrementAndGet()
+        var activeCounted = true
 
         val peerAddr = socket.inetAddress?.hostAddress ?: "127.0.0.1"
         val initialLabel = "$peerAddr:${socket.port}"
-        RawWebSocket.configureSocket(socket, config.bufferSize, soTimeoutMs = 0)
+        RawWebSocket.configureSocket(socket, config.bufferSize, soTimeoutMs = HANDSHAKE_READ_TIMEOUT_MS)
 
         try {
             maybeHandleIdleWakeup()
@@ -591,14 +619,33 @@ class TgWsProxyServer(
             val hs = MtProtoCrypto.tryHandshake(handshake, secretBytes)
             if (hs == null) {
                 stats.connectionsBad.incrementAndGet()
-                ProxyLogger.warn("[$label] Неверный MTProto handshake (несовпадающий секрет или протокол)")
-                runCatching {
-                    withTimeout(BAD_HANDSHAKE_DRAIN_TIMEOUT_MS) {
-                        drainBadHandshake(clientStream)
+                // Free active slot immediately so a misconfigured background client cannot starve real sessions
+                if (activeCounted) {
+                    activeCounted = false
+                    stats.connectionsActive.decrementAndGet()
+                }
+                val now = monoMs()
+                val prevDbg = lastBadHandshakeDebugMonoMs.get()
+                if (prevDbg == 0L || (now - prevDbg) >= BAD_HANDSHAKE_DEBUG_INTERVAL_MS) {
+                    if (lastBadHandshakeDebugMonoMs.compareAndSet(prevDbg, now)) {
+                        val prefixHex = handshake.take(4).joinToString("") { "%02x".format(it) }
+                        ProxyLogger.debug("[$label] Bad MTProto handshake prefix=0x$prefixHex")
                     }
+                }
+                ProxyLogger.warn("[$label] Неверный MTProto handshake (несовпадающий секрет или протокол)")
+                // Zero-thread coroutine delay throttles tight 200/s reconnect loops from stale-secret clients
+                if (badHandshakeThrottled.incrementAndGet() <= MAX_THROTTLED_BAD_HANDSHAKES) {
+                    try {
+                        delay(BAD_HANDSHAKE_THROTTLE_MS)
+                    } finally {
+                        badHandshakeThrottled.decrementAndGet()
+                    }
+                } else {
+                    badHandshakeThrottled.decrementAndGet()
                 }
                 return
             }
+            runCatching { socket.soTimeout = 0 }
 
             var dc = hs.dcId
             val isMedia = hs.isMedia
@@ -682,7 +729,9 @@ class TgWsProxyServer(
                 ProxyLogger.error("[$initialLabel] Ошибка обработки соединения", e)
             }
         } finally {
-            stats.connectionsActive.decrementAndGet()
+            if (activeCounted) {
+                stats.connectionsActive.decrementAndGet()
+            }
             runCatching { socket.close() }
         }
     }
@@ -804,7 +853,7 @@ class TgWsProxyServer(
         val candidates = candidatesForDc(dc, isMedia)
         val cfFailedEarly = CompletableDeferred<Unit>()
 
-        val cfDeferred = async(Dispatchers.IO) {
+        val cfDeferred = async(ProxyDispatchers.network) {
             if (candidates.isEmpty()) {
                 cfFailedEarly.complete(Unit)
                 return@async null
@@ -827,7 +876,7 @@ class TgWsProxyServer(
             }
         }
 
-        val tcpDeferred = async(Dispatchers.IO) {
+        val tcpDeferred = async(ProxyDispatchers.network) {
             withTimeoutOrNull(HAPPY_EYEBALLS_DELAY_MS) {
                 cfFailedEarly.await()
             }
@@ -925,7 +974,7 @@ class TgWsProxyServer(
         port: Int,
         label: String,
         dcBadge: String
-    ): Socket? = withContext(Dispatchers.IO) {
+    ): Socket? = withContext(ProxyDispatchers.network) {
         val warm = tcpWarmPool?.get(dst, port)
         if (warm != null) {
             return@withContext warm
@@ -952,9 +1001,11 @@ class TgWsProxyServer(
                 runCatching { sock.close() }
                 val failures = (tcpFailures[key] ?: 0) + 1
                 tcpFailures[key] = failures
+                val baseMs = if (CfWebSocket.isCfTlsBlocked()) TCP_BACKOFF_BLOCKED_INITIAL_MS else TCP_BACKOFF_INITIAL_MS
+                val maxMs = if (CfWebSocket.isCfTlsBlocked()) TCP_BACKOFF_BLOCKED_MAX_MS else TCP_BACKOFF_MAX_MS
                 val delayMs = min(
-                    (TCP_BACKOFF_INITIAL_MS * 2.0.pow(min(failures - 1, 7))).toLong(),
-                    TCP_BACKOFF_MAX_MS
+                    (baseMs * 2.0.pow(min(failures - 1, 7))).toLong(),
+                    maxMs
                 )
                 tcpRetryAfterMs[key] = monoMs() + delayMs
                 ProxyLogger.warn(
@@ -978,7 +1029,7 @@ class TgWsProxyServer(
         label: String,
         dcBadge: String,
         ctx: CryptoCtx
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(ProxyDispatchers.network) {
         try {
             ProxyLogger.info("[$label] $dcBadge -> TCP fallback ($dst:$port)", dcBadge = dcBadge, routeBadge = "TCP")
             remote.getOutputStream().write(relayInit)
@@ -1131,7 +1182,7 @@ class TgWsProxyServer(
         label: String,
         dcBadge: String,
         ctx: CryptoCtx
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(ProxyDispatchers.network) {
         val warm = tcpWarmPool?.get(dst, port)
         if (warm != null) {
             return@withContext bridgeConnectedTcp(clientStream, warm, dst, port, relayInit, label, dcBadge, ctx)
@@ -1211,7 +1262,7 @@ class TgWsProxyServer(
         val sendQueue = Channel<List<ByteArray>>(capacity = 32)
         val watchdogWakeup = Channel<Unit>(capacity = Channel.CONFLATED)
 
-        val upReadJob = launch(Dispatchers.IO) {
+        val upReadJob = launch(ProxyDispatchers.network) {
             val buf = ByteArray(STREAM_IO_BUFFER_BYTES)
             try {
                 while (isActive) {
@@ -1234,10 +1285,10 @@ class TgWsProxyServer(
                     val totalUp = upBytes.addAndGet(n.toLong())
                     upPackets.incrementAndGet()
 
-                    // Wake watchdog immediately on first upload, start of any media/bulk upload burst,
+                    // Wake watchdog immediately on first upload, start of any real bulk upload (>= 32 KB),
                     // or post-idle resume so blackholed sockets are caught within seconds.
                     val idleSinceRecv = now - ws.lastRecvMonoMs
-                    val isBulkUpload = isMedia || totalUp >= 64 * 1024L
+                    val isBulkUpload = totalUp >= 32 * 1024L
                     if (wasFirstUp || (isBulkUpload && startedUploadWindow) || idleSinceRecv >= WS_POST_IDLE_GAP_MS) {
                         watchdogWakeup.trySend(Unit)
                     }
@@ -1245,7 +1296,7 @@ class TgWsProxyServer(
                         (now - lastPingSentAtMs.get()) >= WS_PONG_TIMEOUT_MS
                     ) {
                         lastPingSentAtMs.set(now)
-                        launch(Dispatchers.IO) {
+                        launch(ProxyDispatchers.network) {
                             runCatching { ws.trySendPing() }
                         }
                     }
@@ -1268,7 +1319,7 @@ class TgWsProxyServer(
             }
         }
 
-        val upWriteJob = launch(Dispatchers.IO) {
+        val upWriteJob = launch(ProxyDispatchers.network) {
             val batch = ArrayList<ByteArray>(8)
             try {
                 for (parts in sendQueue) {
@@ -1294,7 +1345,7 @@ class TgWsProxyServer(
             }
         }
 
-        val downJob = launch(Dispatchers.IO) {
+        val downJob = launch(ProxyDispatchers.network) {
             try {
                 while (isActive) {
                     val data = ws.recv()
@@ -1353,7 +1404,7 @@ class TgWsProxyServer(
         // 3) Active media upload ACK guard (6.5s ping, 12s reset): prevents mid-upload freezes.
         // 4) Post-idle wakeup guard (5s): kills NAT-dropped sockets as soon as Telegram sends data.
         // 5) Periodic WS OP_PING keepalive (55s): ONLY while screen is ON and recently active.
-        val watchdogJob = launch(Dispatchers.IO) {
+        val watchdogJob = launch(Dispatchers.Default) {
             var pingInFlightSinceMs = 0L
             var recvSnapshotBeforePing = 0L
             try {
@@ -1365,7 +1416,7 @@ class TgWsProxyServer(
                     val lastUpBefore = lastUpAtMs.get()
                     val writeInFlightBefore = ws.writeInFlightSinceMs
                     val uploadPendingBefore = pendingUploadSinceMs.get()
-                    val isBulkUploadBefore = isMedia || upBytes.get() >= 64 * 1024L
+                    val isBulkUploadBefore = upBytes.get() >= 32 * 1024L
                     val awaitingFirstReply = upPktsBefore > 0L && downPktsBefore == 0L
                     val awaitingMediaUploadAck = isBulkUploadBefore && uploadPendingBefore > 0L
                     val awaitingWriteFlush = writeInFlightBefore > 0L
@@ -1403,7 +1454,7 @@ class TgWsProxyServer(
                     val uploadPendingAt = pendingUploadSinceMs.get()
 
                     // 1) TCP send-buffer write-stall guard (breaks hung upload writes immediately)
-                    val isBulkUpload = isMedia || upBytes.get() >= 64 * 1024L
+                    val isBulkUpload = upBytes.get() >= 32 * 1024L
                     val writeStallLimitMs = if (isBulkUpload) WS_WRITE_STALL_MEDIA_MS else WS_WRITE_STALL_CHAT_MS
                     if (writeInFlightAt > 0L && (now - writeInFlightAt) >= writeStallLimitMs) {
                         closeReason.set("upload-write-stall")
@@ -1563,7 +1614,7 @@ class TgWsProxyServer(
         val downBytes = AtomicLong(0L)
         val watchdogWakeup = Channel<Unit>(capacity = Channel.CONFLATED)
 
-        val upJob = launch(Dispatchers.IO) {
+        val upJob = launch(ProxyDispatchers.network) {
             val buf = ByteArray(STREAM_IO_BUFFER_BYTES)
             try {
                 while (isActive) {
@@ -1586,7 +1637,7 @@ class TgWsProxyServer(
             }
         }
 
-        val downJob = launch(Dispatchers.IO) {
+        val downJob = launch(ProxyDispatchers.network) {
             val buf = ByteArray(STREAM_IO_BUFFER_BYTES)
             try {
                 while (isActive) {
@@ -1605,7 +1656,7 @@ class TgWsProxyServer(
             }
         }
 
-        val watchdogJob = launch(Dispatchers.IO) {
+        val watchdogJob = launch(Dispatchers.Default) {
             try {
                 while (isActive && !remoteSocket.isClosed) {
                     val firstUpBefore = firstUpAtMs.get()

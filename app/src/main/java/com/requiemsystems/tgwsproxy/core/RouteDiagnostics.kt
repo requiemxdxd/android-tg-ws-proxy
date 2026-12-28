@@ -1,6 +1,5 @@
 package com.requiemsystems.tgwsproxy.core
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -66,14 +65,14 @@ object RouteDiagnostics {
         }
 
         val tasks = mutableListOf(
-            async(Dispatchers.IO) { probeDirectWs(fronted = false) },
-            async(Dispatchers.IO) { probeDirectWs(fronted = true) },
-            async(Dispatchers.IO) { probeCfWs(domainPool, secure = false, requestedSplitMode = TlsSplitMode.OFF) },
-            async(Dispatchers.IO) { probeDirectTcp() }
+            async(ProxyDispatchers.network) { probeDirectWs(fronted = false) },
+            async(ProxyDispatchers.network) { probeDirectWs(fronted = true) },
+            async(ProxyDispatchers.network) { probeCfWs(domainPool, secure = false, requestedSplitMode = TlsSplitMode.OFF) },
+            async(ProxyDispatchers.network) { probeDirectTcp() }
         )
         if (!disableSecure) {
-            tasks.add(2, async(Dispatchers.IO) { probeCfH2(domainPool, requestedSplitMode = tlsSplitMode) })
-            tasks.add(3, async(Dispatchers.IO) { probeCfWs(domainPool, secure = true, requestedSplitMode = tlsSplitMode) })
+            tasks.add(2, async(ProxyDispatchers.network) { probeCfH2(domainPool, requestedSplitMode = tlsSplitMode) })
+            tasks.add(3, async(ProxyDispatchers.network) { probeCfWs(domainPool, secure = true, requestedSplitMode = tlsSplitMode) })
         }
         tasks.awaitAll()
     }
@@ -100,7 +99,7 @@ object RouteDiagnostics {
         }
     }
 
-    private suspend fun probeDirectWs(fronted: Boolean): RouteProbeResult = withContext(Dispatchers.IO) {
+    private suspend fun probeDirectWs(fronted: Boolean): RouteProbeResult = withContext(ProxyDispatchers.network) {
         val ip = ProxyConstants.DEFAULT_DC_REDIRECTS[2] ?: "149.154.167.220"
         val domain = "kws2.web.telegram.org"
         val id = if (fronted) "direct_front" else "direct_tls"
@@ -124,7 +123,7 @@ object RouteDiagnostics {
         }
     }
 
-    private suspend fun probeDirectTcp(): RouteProbeResult = withContext(Dispatchers.IO) {
+    private suspend fun probeDirectTcp(): RouteProbeResult = withContext(ProxyDispatchers.network) {
         val ip = ProxyConstants.DC_DEFAULT_IPS[2] ?: "149.154.167.51"
         val started = System.nanoTime()
         try {
@@ -150,7 +149,7 @@ object RouteDiagnostics {
         coroutineScope {
             val client = clientFor(mode)
             val attempts = domains.map { cfDomain ->
-                async(Dispatchers.IO) {
+                async(ProxyDispatchers.network) {
                     val host = "kws2.$cfDomain"
                     val censored = ProxyLogger.censorDomains(host)
                     val started = System.nanoTime()
@@ -191,8 +190,8 @@ object RouteDiagnostics {
                 return@coroutineScope probeCfH2Once(domains, fixedMode)
             }
             // In AUTO mode, test plain TLS and TLS_RECORD simultaneously instead of waiting serially
-            val plainTask = async(Dispatchers.IO) { probeCfH2Once(domains, TlsSplitMode.OFF) }
-            val splitTask = async(Dispatchers.IO) { probeCfH2Once(domains.take(2), TlsSplitMode.TLS_RECORD) }
+            val plainTask = async(ProxyDispatchers.network) { probeCfH2Once(domains, TlsSplitMode.OFF) }
+            val splitTask = async(ProxyDispatchers.network) { probeCfH2Once(domains.take(2), TlsSplitMode.TLS_RECORD) }
             val plain = plainTask.await()
             val split = splitTask.await()
             when {
@@ -211,7 +210,7 @@ object RouteDiagnostics {
         val id = if (secure) "cf_ws_tls" else "cf_ws_http"
         val badge = if (secure) "CF WS 443" else "CF WS 80"
         val attempts = domains.map { cfDomain ->
-            async(Dispatchers.IO) {
+            async(ProxyDispatchers.network) {
                 val host = "kws2.$cfDomain"
                 val censored = ProxyLogger.censorDomains(host)
                 val started = System.nanoTime()
@@ -258,9 +257,9 @@ object RouteDiagnostics {
             return@coroutineScope probeCfWsOnce(domains, secure = true, mode = fixedMode)
         }
         // In AUTO mode, test plain TLS and all TLS Split strategies simultaneously in one parallel pass
-        val plainTask = async(Dispatchers.IO) { probeCfWsOnce(domains, secure = true, mode = TlsSplitMode.OFF) }
+        val plainTask = async(ProxyDispatchers.network) { probeCfWsOnce(domains, secure = true, mode = TlsSplitMode.OFF) }
         val splitTasks = listOf(TlsSplitMode.TLS_RECORD, TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { m ->
-            async(Dispatchers.IO) { probeCfWsOnce(domains.take(2), secure = true, mode = m) }
+            async(ProxyDispatchers.network) { probeCfWsOnce(domains.take(2), secure = true, mode = m) }
         }
         val plain = plainTask.await()
         val bestSplit = splitTasks.awaitAll().filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }

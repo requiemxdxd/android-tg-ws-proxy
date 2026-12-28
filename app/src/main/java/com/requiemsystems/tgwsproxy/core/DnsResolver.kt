@@ -1,6 +1,5 @@
 package com.requiemsystems.tgwsproxy.core
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -90,7 +89,7 @@ object DnsResolver : Dns {
         throw UnknownHostException("Unable to resolve $clean via system DNS or DoH")
     }
 
-    suspend fun resolvePreferIpv4(hostOrIp: String): String = withContext(Dispatchers.IO) {
+    suspend fun resolvePreferIpv4(hostOrIp: String): String = withContext(ProxyDispatchers.network) {
         val clean = hostOrIp.trim()
         if (ProxyConstants.isValidIpv4(clean)) return@withContext clean
         val addrs = lookup(clean)

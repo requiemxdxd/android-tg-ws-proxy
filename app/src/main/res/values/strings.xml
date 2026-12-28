@@ -14,8 +14,6 @@
     <string name="status_disconnected">Stopped</string>
     <string name="action_start">Start</string>
     <string name="action_stop">Stop</string>
-    <string name="tap_to_start">Local MTProto bridge on port %1$d</string>
-    <string name="tap_to_stop">Listening on %1$s:%2$d</string>
     <string name="apply_in_telegram">Connect in Telegram</string>
     <string name="connect_options_title">Telegram connection link</string>
     <string name="connect_options_subtitle">Choose how to open the local proxy link or copy it manually</string>
@@ -42,6 +40,9 @@
     <string name="diagnostics_running">Checking routes</string>
     <string name="diagnostics_rerun">Run again</string>
     <string name="diagnostics_close">Close</string>
+    <string name="diagnostics_best_route">Working route: %1$s · %2$d ms</string>
+    <string name="diagnostics_none_working">None of the checked routes responded</string>
+    <string name="diagnostics_isp_blocked_hint">Unreachable ports/IPs are restricted by your ISP — traffic routes automatically via %1$s</string>
 
     <!-- Battery Optimization -->
     <string name="battery_opt_title">Background reliability</string>
@@ -129,56 +130,33 @@
     <!-- About Screen -->
     <string name="about_title">About</string>
     <string name="about_hero_desc">Local MTProto WebSocket and HTTP/2 bridge for Telegram on Android. Pure Kotlin core without external runtimes.</string>
-    <string name="about_actions">Diagnostics and guide</string>
     <string name="about_project">Credits</string>
     <string name="about_author_label">Fork author</string>
-    <string name="about_author_subtitle">requiemsystems · github.com/requiemxdxd</string>
     <string name="about_repo_label">GitHub repository</string>
-    <string name="about_repo_subtitle">github.com/requiemxdxd/android-tg-ws-proxy</string>
     <string name="about_discussions_label">Discussions</string>
-    <string name="about_discussions_subtitle">ISP questions, ideas and community chat</string>
     <string name="about_discussions_subtitle_short">ISP questions and ideas</string>
     <string name="about_core_label">Core</string>
-    <string name="about_core_subtitle">github.com/Flowseal/tg-ws-proxy</string>
     <string name="auto_check_updates_title">Auto-check for updates</string>
     <string name="auto_check_updates_subtitle">Check GitHub Releases on each app launch</string>
-    <string name="check_updates">Check for updates</string>
     <string name="check_updates_short">Updates</string>
     <string name="check_updates_short_checking">Checking…</string>
     <string name="check_updates_short_found">Update v%1$s</string>
     <string name="changelog_short_btn">Changes</string>
-    <string name="check_updates_current">Installed: v%1$s</string>
-    <string name="check_updates_checking">Checking GitHub Releases…</string>
-    <string name="check_updates_found">Update v%1$s available</string>
     <string name="update_available_title">Update available</string>
     <string name="update_apk_size">APK size: %1$s</string>
-    <string name="update_downloading">Downloading APK…</string>
-    <string name="update_permission_hint">Allow app installation from this source in Android settings, then return to continue</string>
-    <string name="update_ready_hint">APK downloaded and ready to install</string>
-    <string name="update_error_fmt">Error: %1$s</string>
     <string name="update_now">Update</string>
-    <string name="update_cancel">Cancel</string>
-    <string name="update_allow_install">Allow &amp; install</string>
-    <string name="update_install">Install</string>
-    <string name="update_open_github">GitHub</string>
     <string name="update_later">Later</string>
     <string name="update_up_to_date">You have the latest version</string>
     <string name="update_check_failed">Update check failed: %1$s</string>
-    <string name="update_install_failed">Could not start package installer</string>
-    <string name="build_report">Copy diagnostic report</string>
-    <string name="build_report_subtitle">Device info, active config and recent errors</string>
     <string name="build_report_short">Diagnostics</string>
     <string name="build_report_short_sub">Copy report</string>
     <string name="report_copied">Report copied</string>
-    <string name="report_problem">Report a problem</string>
-    <string name="report_problem_subtitle">Pre-filled GitHub Issue with device model and Android version</string>
     <string name="report_problem_short">Bug report</string>
     <string name="report_problem_short_sub">GitHub Issue</string>
     <string name="changelog_dialog_title">Changelog</string>
     <string name="changelog_all_releases">All releases</string>
-    <string name="current_version_changelog">## Interface Redesign\n- **Full Material 3 redesign:** clean borderless tonal surfaces, strict `4dp / 8dp` spacing grid, and refined typography.\n- **Shape morphing &amp; smooth motion:** circular idle controls morphing into rounded squares when active, spring physics, and fluid 1:1 finger-tracked tab swiping.\n- **True edge-to-edge:** fully floating translucent bottom bar with seamless scrolling behind top and bottom system bars.\n- **Reworked screens:** compact Telegram connect bar, decluttered About tab, larger structured release notes sheet, and adaptive `NavigationRail` on tablets.\n- **New launcher icon:** minimalist `Outline Arc` in neutral Material 3 style with 1:1 Android 13+ themed icon support.\n\n## Media &amp; Stability\n- **No more stuck uploads:** eliminated the write lock deadlock and added socket stall watchdogs so stuck transfers reset within 10–12s and reconnect cleanly.\n- **Faster media transfers:** enlarged stream &amp; HTTP/2 buffers (`128–256 KB`), batched frame coalescing on upload, expanded `CF H2` limits (12 streams / 12 MB), and multi-domain load spreading for video streams.\n- **Smart pool quarantine &amp; liveness:** direct `WS Pool` automatically yields to Cloudflare when throttled by the ISP; stale pooled sockets are rejected in 0 ms.\n- **Hardened HTTP/2:** tighter 18–26s timeouts, stalled upload rotation, `HTML-404` filtering, and `-404` burst cooldowns.\n\n## Route Selection\n- **Parallel probing + race:** Cloudflare domains and TLS Split modes now probe simultaneously in waves while preserving the Happy Eyeballs direct TCP race.\n- **Faster route lock:** settles in ~0.6s on working `CF 443` and locks `CF WS 80` when port 443 is blocked.\n\n## Automation\n- **MacroDroid &amp; Tasker Intents:** added `ProxyControlReceiver` with `START`, `STOP`, `TOGGLE`, and `RESTART` commands (thanks to `@faliner` for the idea).</string>
+    <string name="current_version_changelog">## Stability &amp; Core\n- **No more full-app freezes:** moved blocking socket I/O and service lifecycle off global `Dispatchers.IO` into dedicated `ProxyDispatchers` pools so the power toggle, log filters, and update checks stay responsive under heavy load.\n- **Bad handshake flood protection:** background reconnect loops with a stale secret no longer consume active session slots, flood the log buffer, or spin threads (zero-thread `1s` throttle).\n- **Clean stop &amp; restart lifecycle:** split fast `abortImmediately()` from full resource teardown in `stop()`, and guarded `stopSelf()` with `latestStartId` for rapid Stop → Start toggles.\n- **Media reliability:** `isBulkUpload` now triggers only on real uploads `≥ 32 KB` (no false resets of healthy `DC2m` sockets), `CF WsPool` warmup uses polite 2-slot batches (`2.8–4.0s` timeouts), and route tuning recovers on wakeup after offline transitions.\n- **API 24+ compatibility:** replaced `java.util.Base64` fallback with a pure Kotlin encoder (Android Lint: `0` errors).\n\n## Interface &amp; Themes\n- **Dimmed light theme &amp; Material You contrast:** softened glaring white light-mode surfaces into calm matte tones and strengthened tonal separation &amp; accent contrast in both themes.\n- **Concentric switches &amp; clean nav pill:** aligned segmented button corners with outer capsules (`App / Link`, `0/2/4/6`, `TLS Split`, `Theme`) and eliminated the pale shadow crescent beneath the floating bottom bar.\n- **Smoother animations:** fixed hero card height, synchronized power tile/dot/status text transitions, guarded against stuck `isStopping`, switched `About ↔ Proxy` jumps to instant crossfade (no flashing middle tabs), and solidified the top status-bar scrim.\n- **Polished bottom sheets:** added `navigationBarsPadding()` across all sheets, scrollable route diagnostics list, and `imePadding()` in manual DC IP overrides.</string>
     <string name="help_title">How routing works</string>
-    <string name="help_subtitle">Direct WS pool, Cloudflare HTTP/2 media and port 80 failover</string>
     <string name="help_subtitle_short">WS Pool, Cloudflare H2 and port 80</string>
     <string name="understood">Done</string>
 

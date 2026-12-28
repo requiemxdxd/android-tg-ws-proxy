@@ -80,24 +80,24 @@ import com.requiemsystems.tgwsproxy.ui.theme.SemanticColors
  */
 val ExpressiveEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 val ExpressiveSpatialSpring = spring<Float>(
-    dampingRatio = 0.68f,
-    stiffness = 420f
+    dampingRatio = 0.76f,
+    stiffness = 520f
 )
 val ExpressiveShapeSpring = spring<Dp>(
-    dampingRatio = 0.66f,
-    stiffness = 380f
+    dampingRatio = 0.84f,
+    stiffness = 680f
 )
 val ExpressiveEffectsSpring = spring<Color>(
     dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMediumLow
+    stiffness = 800f
 )
 
 // Cached shapes to avoid per-recomposition allocations
 private val CardOuterShape = RoundedCornerShape(24.dp)
 private val ControlOuterShape = RoundedCornerShape(24.dp)
 private val ControlInnerShape = RoundedCornerShape(14.dp)
-private val NavBarOuterShape = RoundedCornerShape(34.dp)
-private val NavBarInnerShape = RoundedCornerShape(26.dp)
+private val NavBarOuterShape = CircleShape
+private val NavBarInnerShape = CircleShape
 private val TagShape = CircleShape
 
 @Composable
@@ -294,8 +294,10 @@ fun <T> ExpressiveSegmentedRow(
                 .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            for ((value, label) in items) {
+            items.forEachIndexed { index, (value, label) ->
                 val isSelected = value == selected
+                val isFirst = index == 0
+                val isLast = index == items.lastIndex
                 val bg by animateColorAsState(
                     targetValue = if (isSelected) {
                         MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (enabled) 1f else 0.45f)
@@ -314,12 +316,22 @@ fun <T> ExpressiveSegmentedRow(
                     animationSpec = ExpressiveEffectsSpring,
                     label = "seg_fg"
                 )
-                val segCorner by animateDpAsState(
-                    targetValue = if (isSelected) 12.dp else 24.dp,
+                // Keep outer capsule corners strictly concentric (24dp - 4dp padding = 20dp)
+                // so selected items never poke outside the rounded container track.
+                val innerRadius = ((height - 8.dp) / 2f).coerceAtLeast(12.dp)
+                val seamCorner by animateDpAsState(
+                    targetValue = if (isSelected) 10.dp else innerRadius,
                     animationSpec = ExpressiveShapeSpring,
-                    label = "seg_corner"
+                    label = "seg_seam_corner"
                 )
-                val segShape = remember(segCorner) { RoundedCornerShape(segCorner) }
+                val segShape = remember(isFirst, isLast, innerRadius, seamCorner) {
+                    RoundedCornerShape(
+                        topStart = if (isFirst) innerRadius else seamCorner,
+                        bottomStart = if (isFirst) innerRadius else seamCorner,
+                        topEnd = if (isLast) innerRadius else seamCorner,
+                        bottomEnd = if (isLast) innerRadius else seamCorner
+                    )
+                }
                 Surface(
                     modifier = Modifier
                         .weight(1f)
@@ -524,11 +536,16 @@ fun TunnelHopSignature(
     isConnecting: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val dotColor = when {
+    val targetDotColor = when {
         isRunning -> semanticPositive()
         isConnecting -> semanticWarning()
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
     }
+    val dotColor by animateColorAsState(
+        targetValue = targetDotColor,
+        animationSpec = ExpressiveEffectsSpring,
+        label = "hop_dot_color"
+    )
     val hopText = when {
         isRunning && !activeRoute.isNullOrBlank() -> "$endpoint → $activeRoute"
         isRunning -> "$endpoint → Auto"
@@ -725,10 +742,11 @@ fun ExpressiveFloatingNavBar(
                 .fillMaxWidth()
                 .height(64.dp),
             shape = NavBarOuterShape,
-            color = cs.surfaceContainerHigh.copy(alpha = 0.94f),
+            color = cs.surfaceContainerHigh,
             contentColor = cs.onSurface,
-            tonalElevation = 6.dp,
-            shadowElevation = 8.dp
+            border = BorderStroke(0.5.dp, cs.outlineVariant.copy(alpha = 0.28f)),
+            tonalElevation = 0.dp,
+            shadowElevation = 4.dp
         ) {
             BoxWithConstraints(
                 modifier = Modifier

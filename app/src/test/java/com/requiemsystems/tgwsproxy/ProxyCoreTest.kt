@@ -942,4 +942,67 @@ class ProxyCoreTest {
             poolScope.cancel()
         }
     }
+
+    @Test
+    fun testBadHandshakeStormDoesNotStarveDispatchersIoAndStopsFast() = runBlocking {
+        val port = java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { it.localPort }
+        val cfg = ProxyConfig(
+            host = "127.0.0.1",
+            port = port,
+            secret = "0123456789abcdef0123456789abcdef",
+            dcRedirects = emptyMap(),
+            poolSize = 0,
+            fallbackCfProxy = false,
+            cfProxyH2Media = false
+        )
+        val server = TgWsProxyServer(cfg)
+        val sockets = ArrayList<java.net.Socket>()
+        try {
+            server.start()
+            val garbage = ByteArray(64) { i -> (i * 7 + 3).toByte() }
+            repeat(72) {
+                val sock = java.net.Socket("127.0.0.1", port)
+                sock.getOutputStream().write(garbage)
+                sock.getOutputStream().flush()
+                sockets.add(sock)
+            }
+
+            // Even during a 72-connection bad-handshake storm (> 64 Dispatchers.IO limit),
+            // global Dispatchers.IO (used by DataStore & AppUpdater) must stay instantaneous!
+            val ioLatencyMs = withTimeout(1_000L) {
+                val t0 = System.nanoTime()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    1 + 1
+                }
+                (System.nanoTime() - t0) / 1_000_000L
+            }
+            assertTrue("Dispatchers.IO must not starve during proxy storm (took ${ioLatencyMs}ms)", ioLatencyMs < 500L)
+
+            // Wait briefly for bad handshakes to be drained & rejected quickly (< 2s instead of 10s+ hang)
+            withTimeout(3_000L) {
+                while (server.stats.connectionsBad.get() < 72L) {
+                    delay(50L)
+                }
+            }
+            assertTrue("Expected all 72 bad handshakes recorded", server.stats.connectionsBad.get() >= 72L)
+
+            // Emergency abort + stop must finish cleanly in < 2s AND still run full teardown
+            ProxyLogger.clear()
+            val stopMs = withTimeout(2_500L) {
+                val t0 = System.nanoTime()
+                server.abortImmediately()
+                server.stop()
+                (System.nanoTime() - t0) / 1_000_000L
+            }
+            assertTrue("Server stop must finish fast (took ${stopMs}ms)", stopMs < 2_500L)
+            assertTrue(
+                "stop() after abortImmediately() must still run full cleanup",
+                ProxyLogger.logs.value.any { it.message.contains("Прокси остановлен") }
+            )
+        } finally {
+            sockets.forEach { runCatching { it.close() } }
+            runCatching { server.abortImmediately() }
+            runCatching { server.stop() }
+        }
+    }
 }

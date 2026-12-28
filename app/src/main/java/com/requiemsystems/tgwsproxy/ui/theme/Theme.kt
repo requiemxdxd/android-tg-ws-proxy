@@ -552,58 +552,68 @@ private fun resolvePalette(palette: String, isDark: Boolean): ColorScheme = when
 }
 
 /**
- * Applies uniform light-mode surface darkening (including Android 12+ dynamic Material You)
- * and a subtle contrast boost across both light and dark color schemes.
+ * Applies eye-friendly light-mode dimming (eliminating blinding pure-white glare on OLED displays,
+ * including Android 12+ dynamic Material You) and strengthens tonal container & accent contrast
+ * across both light and dark schemes.
  */
 private fun tuneColorScheme(base: ColorScheme, isDark: Boolean, isDynamic: Boolean): ColorScheme {
     if (isDark) {
+        val darkCardLift = if (isDynamic) 0.05f else 0.02f
+        val darkHighLift = if (isDynamic) 0.09f else 0.03f
         return base.copy(
-            onBackground = lerp(base.onBackground, Color.White, 0.22f),
-            onSurface = lerp(base.onSurface, Color.White, 0.22f),
-            onSurfaceVariant = lerp(base.onSurfaceVariant, Color.White, 0.16f),
-            onPrimaryContainer = lerp(base.onPrimaryContainer, Color.White, 0.14f),
-            onSecondaryContainer = lerp(base.onSecondaryContainer, Color.White, 0.14f),
-            onTertiaryContainer = lerp(base.onTertiaryContainer, Color.White, 0.14f),
-            outline = lerp(base.outline, Color.White, 0.14f),
-            outlineVariant = lerp(base.outlineVariant, Color.White, 0.10f)
+            primary = lerp(base.primary, Color.White, if (isDynamic) 0.08f else 0.03f),
+            primaryContainer = lerp(base.primaryContainer, base.primary, if (isDynamic) 0.14f else 0.05f),
+            secondaryContainer = lerp(base.secondaryContainer, base.secondary, if (isDynamic) 0.12f else 0.04f),
+            tertiaryContainer = lerp(base.tertiaryContainer, base.tertiary, if (isDynamic) 0.12f else 0.04f),
+            surfaceContainer = lerp(base.surfaceContainer, base.onSurface, darkCardLift),
+            surfaceContainerHigh = lerp(base.surfaceContainerHigh, base.onSurface, darkHighLift),
+            surfaceContainerHighest = lerp(base.surfaceContainerHighest, base.onSurface, darkHighLift + 0.03f),
+            onBackground = lerp(base.onBackground, Color.White, 0.24f),
+            onSurface = lerp(base.onSurface, Color.White, 0.24f),
+            onSurfaceVariant = lerp(base.onSurfaceVariant, Color.White, 0.20f),
+            onPrimaryContainer = lerp(base.onPrimaryContainer, Color.White, 0.18f),
+            onSecondaryContainer = lerp(base.onSecondaryContainer, Color.White, 0.18f),
+            onTertiaryContainer = lerp(base.onTertiaryContainer, Color.White, 0.18f),
+            outline = lerp(base.outline, Color.White, 0.18f),
+            outlineVariant = lerp(base.outlineVariant, Color.White, 0.14f)
         )
     }
 
-    // Light mode: deepen all surface fragments and lift text/border/accent contrast.
-    // Dynamic Material You starts much brighter/whiter than our custom schemes, so blend stronger there.
-    val tintTarget = lerp(base.surfaceVariant, base.onSurface, if (isDynamic) 0.16f else 0.08f)
-    val bgRatio = if (isDynamic) 0.46f else 0.20f
-    val lowestRatio = if (isDynamic) 0.30f else 0.14f
-    val lowRatio = if (isDynamic) 0.38f else 0.18f
-    val medRatio = if (isDynamic) 0.46f else 0.22f
-    val highRatio = if (isDynamic) 0.54f else 0.26f
-    val highestRatio = if (isDynamic) 0.62f else 0.30f
+    // Light mode: comfortably dimmed matte canvas (no glaring pure white) paired with crisp tonal
+    // elevation steps so cards, inner tiles, controls, and Material You accents separate cleanly.
+    val shadeTarget = lerp(base.surfaceVariant, base.onSurface, if (isDynamic) 0.24f else 0.16f)
+    val deepBackground = lerp(base.background, shadeTarget, if (isDynamic) 0.56f else 0.34f)
+    // Cards sit as calm soft-matte elevated surfaces over the dimmed background (never pure white),
+    // while inner tiles, fields, segmented tracks and floating nav bar step distinctly darker.
+    val cardSurface = lerp(base.surfaceContainerLowest, shadeTarget, if (isDynamic) 0.36f else 0.14f)
+    val lowSurface = lerp(base.surfaceContainerLow, shadeTarget, if (isDynamic) 0.42f else 0.20f)
+    val highSurface = lerp(base.surfaceContainerHigh, shadeTarget, if (isDynamic) 0.66f else 0.44f)
+    val highestSurface = lerp(base.surfaceContainerHighest, shadeTarget, if (isDynamic) 0.74f else 0.52f)
 
-    val deepBackground = lerp(base.background, tintTarget, bgRatio)
     return base.copy(
-        primary = lerp(base.primary, Color.Black, if (isDynamic) 0.16f else 0.08f),
+        primary = lerp(base.primary, Color.Black, if (isDynamic) 0.22f else 0.12f),
         onPrimary = Color.White,
-        primaryContainer = lerp(base.primaryContainer, base.primary, if (isDynamic) 0.18f else 0.08f),
-        onPrimaryContainer = lerp(base.onPrimaryContainer, Color.Black, 0.30f),
-        secondary = lerp(base.secondary, Color.Black, 0.14f),
-        secondaryContainer = lerp(base.secondaryContainer, base.secondary, if (isDynamic) 0.16f else 0.08f),
-        onSecondaryContainer = lerp(base.onSecondaryContainer, Color.Black, 0.30f),
-        tertiary = lerp(base.tertiary, Color.Black, if (isDynamic) 0.16f else 0.08f),
-        tertiaryContainer = lerp(base.tertiaryContainer, base.tertiary, if (isDynamic) 0.18f else 0.08f),
-        onTertiaryContainer = lerp(base.onTertiaryContainer, Color.Black, 0.30f),
+        primaryContainer = lerp(base.primaryContainer, base.primary, if (isDynamic) 0.28f else 0.16f),
+        onPrimaryContainer = lerp(base.onPrimaryContainer, Color.Black, 0.44f),
+        secondary = lerp(base.secondary, Color.Black, if (isDynamic) 0.20f else 0.14f),
+        secondaryContainer = lerp(base.secondaryContainer, base.secondary, if (isDynamic) 0.26f else 0.14f),
+        onSecondaryContainer = lerp(base.onSecondaryContainer, Color.Black, 0.42f),
+        tertiary = lerp(base.tertiary, Color.Black, if (isDynamic) 0.22f else 0.14f),
+        tertiaryContainer = lerp(base.tertiaryContainer, base.tertiary, if (isDynamic) 0.26f else 0.16f),
+        onTertiaryContainer = lerp(base.onTertiaryContainer, Color.Black, 0.42f),
         background = deepBackground,
-        onBackground = lerp(base.onBackground, Color.Black, 0.42f),
+        onBackground = lerp(base.onBackground, Color.Black, 0.56f),
         surface = deepBackground,
-        onSurface = lerp(base.onSurface, Color.Black, 0.42f),
-        surfaceVariant = lerp(base.surfaceVariant, tintTarget, if (isDynamic) 0.48f else 0.22f),
-        onSurfaceVariant = lerp(base.onSurfaceVariant, Color.Black, 0.34f),
-        surfaceContainerLowest = lerp(base.surfaceContainerLowest, tintTarget, lowestRatio),
-        surfaceContainerLow = lerp(base.surfaceContainerLow, tintTarget, lowRatio),
-        surfaceContainer = lerp(base.surfaceContainer, tintTarget, medRatio),
-        surfaceContainerHigh = lerp(base.surfaceContainerHigh, tintTarget, highRatio),
-        surfaceContainerHighest = lerp(base.surfaceContainerHighest, tintTarget, highestRatio),
-        outline = lerp(base.outline, Color.Black, 0.24f),
-        outlineVariant = lerp(base.outlineVariant, base.onSurface, if (isDynamic) 0.26f else 0.14f)
+        onSurface = lerp(base.onSurface, Color.Black, 0.56f),
+        surfaceVariant = lerp(base.surfaceVariant, shadeTarget, if (isDynamic) 0.58f else 0.36f),
+        onSurfaceVariant = lerp(base.onSurfaceVariant, Color.Black, 0.46f),
+        surfaceContainerLowest = lerp(base.surfaceContainerLowest, shadeTarget, if (isDynamic) 0.28f else 0.10f),
+        surfaceContainerLow = lowSurface,
+        surfaceContainer = cardSurface,
+        surfaceContainerHigh = highSurface,
+        surfaceContainerHighest = highestSurface,
+        outline = lerp(base.outline, Color.Black, 0.32f),
+        outlineVariant = lerp(base.outlineVariant, base.onSurface, if (isDynamic) 0.34f else 0.22f)
     )
 }
 

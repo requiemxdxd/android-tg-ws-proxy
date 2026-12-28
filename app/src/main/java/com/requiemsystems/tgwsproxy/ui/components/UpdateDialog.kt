@@ -39,7 +39,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -137,7 +138,10 @@ internal fun ReleaseNotesSheetContent(
     onCloseClick: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
-    val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.62f).dp.coerceIn(300.dp, 580.dp)
+    val windowHeightDp = with(LocalDensity.current) {
+        LocalWindowInfo.current.containerSize.height.toDp()
+    }
+    val maxBodyHeight = (windowHeightDp * 0.62f).coerceIn(300.dp, 580.dp)
 
     Column(
         modifier = Modifier
