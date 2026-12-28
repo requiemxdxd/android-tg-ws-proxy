@@ -8,16 +8,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -33,12 +40,12 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.requiemsystems.tgwsproxy.R
 import com.requiemsystems.tgwsproxy.SettingsStore
+import com.requiemsystems.tgwsproxy.core.ProxyConstants
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
 import com.requiemsystems.tgwsproxy.core.ReleaseUpdateInfo
-import com.requiemsystems.tgwsproxy.ui.components.AppUpdateDialog
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveFloatingNavBar
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveNavDestination
-import com.requiemsystems.tgwsproxy.ui.components.VersionChangelogDialog
+import com.requiemsystems.tgwsproxy.ui.components.ReleaseNotesSheetContent
 import com.requiemsystems.tgwsproxy.ui.screens.AboutScreen
 import com.requiemsystems.tgwsproxy.ui.screens.LogsScreen
 import com.requiemsystems.tgwsproxy.ui.screens.ProxyScreen
@@ -48,6 +55,7 @@ import com.requiemsystems.tgwsproxy.ui.theme.TgWsProxyTheme
 @Composable
 private fun PreviewAppScaffold(
     selectedIndex: Int,
+    themeMode: String = "dark",
     content: @Composable (PaddingValues) -> Unit
 ) {
     val navProxy = stringResource(R.string.nav_proxy)
@@ -64,7 +72,7 @@ private fun PreviewAppScaffold(
     }
 
     TgWsProxyTheme(
-        themeMode = "dark",
+        themeMode = themeMode,
         dynamicColor = false,
         themePalette = "espresso"
     ) {
@@ -72,21 +80,16 @@ private fun PreviewAppScaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             contentColor = MaterialTheme.colorScheme.onBackground,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            bottomBar = {
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { _ ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                content(PaddingValues(top = 0.dp, bottom = 88.dp))
                 ExpressiveFloatingNavBar(
                     destinations = destinations,
                     selectedIndex = selectedIndex,
-                    onSelect = {}
+                    onSelect = {},
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 )
-            }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                content(PaddingValues(bottom = 8.dp))
             }
         }
     }
@@ -107,7 +110,7 @@ fun ProxyScreenPreview() {
             settingsStore = SettingsStore(context),
             isIgnoringBattery = true,
             onRequestBatteryExemption = {},
-            bottomContentPadding = bottomPadding
+            contentPadding = bottomPadding
         )
     }
 }
@@ -131,15 +134,14 @@ fun SettingsScreenPreview() {
     }
     CompositionLocalProvider(LocalSoftwareKeyboardController provides noOpKeyboard) {
         PreviewAppScaffold(selectedIndex = 1) { bottomPadding ->
-            val dummyFocus = remember { FocusRequester() }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .focusProperties { enter = { FocusRequester.Cancel } }
+                    .focusProperties { onEnter = { cancelFocusChange() } }
             ) {
                 SettingsScreen(
                     settingsStore = SettingsStore(context),
-                    bottomContentPadding = bottomPadding
+                    contentPadding = bottomPadding
                 )
             }
         }
@@ -169,7 +171,7 @@ fun LogsScreenPreview() {
     PreviewAppScaffold(selectedIndex = 2) { bottomPadding ->
         LogsScreen(
             settingsStore = SettingsStore(context),
-            bottomContentPadding = bottomPadding
+            contentPadding = bottomPadding
         )
     }
 }
@@ -190,16 +192,17 @@ fun AboutScreenPreview() {
             isCheckingUpdate = false,
             availableUpdate = null,
             onCheckForUpdates = {},
-            bottomContentPadding = bottomPadding
+            contentPadding = bottomPadding
         )
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Preview(
-    name = "5. Changelog Dialog (RU)",
+    name = "5. Changelog Sheet (RU)",
     locale = "ru",
     widthDp = 412,
-    heightDp = 760,
+    heightDp = 915,
     showBackground = true
 )
 @Composable
@@ -209,27 +212,50 @@ fun VersionChangelogDialogPreview() {
         dynamicColor = false,
         themePalette = "espresso"
     ) {
-        Surface(
+        val cs = MaterialTheme.colorScheme
+        Box(
             modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
+            contentAlignment = Alignment.BottomCenter
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                VersionChangelogDialog(
-                    versionName = "1.2.1",
-                    changelogMarkdown = stringResource(R.string.current_version_changelog),
-                    onOpenReleases = {},
-                    onDismiss = {}
-                )
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = cs.scrim.copy(alpha = 0.50f)
+            ) {}
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = cs.surfaceContainerLow,
+                contentColor = cs.onSurface
+            ) {
+                androidx.compose.foundation.layout.Column(
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    BottomSheetDefaults.DragHandle()
+                    ReleaseNotesSheetContent(
+                        icon = Icons.Rounded.History,
+                        title = stringResource(R.string.changelog_dialog_title),
+                        versionPill = "v1.3.0",
+                        secondaryMeta = "Core v${ProxyConstants.CORE_UPSTREAM_VERSION}",
+                        markdown = stringResource(R.string.current_version_changelog),
+                        primaryLabel = stringResource(R.string.diagnostics_close),
+                        primaryIcon = null,
+                        onPrimaryClick = {},
+                        secondaryLabel = stringResource(R.string.changelog_all_releases),
+                        secondaryIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        onSecondaryClick = {},
+                        onCloseClick = {}
+                    )
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Preview(
-    name = "6. Update Dialog (RU)",
+    name = "6. Update Sheet (RU)",
     locale = "ru",
     widthDp = 412,
-    heightDp = 760,
+    heightDp = 915,
     showBackground = true
 )
 @Composable
@@ -239,26 +265,83 @@ fun AppUpdateDialogPreview() {
         dynamicColor = false,
         themePalette = "espresso"
     ) {
-        Surface(
+        val cs = MaterialTheme.colorScheme
+        Box(
             modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
+            contentAlignment = Alignment.BottomCenter
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                AppUpdateDialog(
-                    release = ReleaseUpdateInfo(
-                        tagName = "v1.2.1",
-                        versionName = "1.2.1",
-                        title = "TG WS Proxy v1.2.1",
-                        releaseNotes = stringResource(R.string.current_version_changelog),
-                        htmlUrl = "https://github.com/requiemxdxd/android-tg-ws-proxy/releases/tag/v1.2.1",
-                        apkDownloadUrl = null,
-                        apkSizeBytes = 2_097_152L,
-                        apkFileName = "TG-WS-Proxy-v1.2.1-release.apk"
-                    ),
-                    onOpenGitHub = {},
-                    onDismiss = {}
-                )
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = cs.scrim.copy(alpha = 0.50f)
+            ) {}
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = cs.surfaceContainerLow,
+                contentColor = cs.onSurface
+            ) {
+                androidx.compose.foundation.layout.Column(
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    BottomSheetDefaults.DragHandle()
+                    ReleaseNotesSheetContent(
+                        icon = Icons.Rounded.SystemUpdate,
+                        title = stringResource(R.string.update_available_title),
+                        versionPill = "v1.2.1 → v1.3.0",
+                        secondaryMeta = stringResource(R.string.update_apk_size, ProxyConstants.humanBytes(2_111_321L)),
+                        markdown = stringResource(R.string.current_version_changelog),
+                        primaryLabel = stringResource(R.string.update_now),
+                        primaryIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        onPrimaryClick = {},
+                        secondaryLabel = stringResource(R.string.update_later),
+                        secondaryIcon = null,
+                        onSecondaryClick = {},
+                        onCloseClick = {}
+                    )
+                }
             }
         }
+    }
+}
+
+@Preview(
+    name = "8. About Screen Light + 1.3x Font (RU)",
+    locale = "ru",
+    widthDp = 412,
+    heightDp = 915,
+    fontScale = 1.3f,
+    showBackground = true
+)
+@Composable
+fun AboutScreenLightLargeFontPreview() {
+    val context = LocalContext.current
+    PreviewAppScaffold(selectedIndex = 3, themeMode = "light") { bottomPadding ->
+        AboutScreen(
+            settingsStore = SettingsStore(context),
+            isCheckingUpdate = false,
+            availableUpdate = null,
+            onCheckForUpdates = {},
+            contentPadding = bottomPadding
+        )
+    }
+}
+
+@Preview(
+    name = "7. Proxy Screen Light + 1.3x Font (RU)",
+    locale = "ru",
+    widthDp = 412,
+    heightDp = 915,
+    fontScale = 1.3f,
+    showBackground = true
+)
+@Composable
+fun ProxyScreenLightLargeFontPreview() {
+    val context = LocalContext.current
+    PreviewAppScaffold(selectedIndex = 0, themeMode = "light") { bottomPadding ->
+        ProxyScreen(
+            settingsStore = SettingsStore(context),
+            isIgnoringBattery = true,
+            onRequestBatteryExemption = {},
+            contentPadding = bottomPadding
+        )
     }
 }

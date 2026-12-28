@@ -184,21 +184,23 @@ object RouteDiagnostics {
                 ?: RouteProbeResult("cf_h2", "CF H2", "cf:443", false, null, "Недоступно")
         }
 
-    private suspend fun probeCfH2(domains: List<String>, requestedSplitMode: TlsSplitMode): RouteProbeResult {
-        val preferredMode = when {
-            requestedSplitMode.isSplitting -> requestedSplitMode
-            requestedSplitMode == TlsSplitMode.AUTO ->
-                RouteAutoTuner.latestActiveSplitMode?.takeIf { it.isSplitting } ?: TlsSplitMode.OFF
-            else -> TlsSplitMode.OFF
+    private suspend fun probeCfH2(domains: List<String>, requestedSplitMode: TlsSplitMode): RouteProbeResult =
+        coroutineScope {
+            if (requestedSplitMode != TlsSplitMode.AUTO) {
+                val fixedMode = if (requestedSplitMode.isSplitting) requestedSplitMode else TlsSplitMode.OFF
+                return@coroutineScope probeCfH2Once(domains, fixedMode)
+            }
+            // In AUTO mode, test plain TLS and TLS_RECORD simultaneously instead of waiting serially
+            val plainTask = async(Dispatchers.IO) { probeCfH2Once(domains, TlsSplitMode.OFF) }
+            val splitTask = async(Dispatchers.IO) { probeCfH2Once(domains.take(2), TlsSplitMode.TLS_RECORD) }
+            val plain = plainTask.await()
+            val split = splitTask.await()
+            when {
+                plain.ok && (!split.ok || (plain.latencyMs ?: Long.MAX_VALUE) <= (split.latencyMs ?: Long.MAX_VALUE) + 300L) -> plain
+                split.ok -> split
+                else -> plain
+            }
         }
-        val first = probeCfH2Once(domains, preferredMode)
-        if (first.ok || requestedSplitMode != TlsSplitMode.AUTO || preferredMode.isSplitting) {
-            return first
-        }
-        // In AUTO mode, also check if TLS_RECORD bypasses DPI on 443
-        val splitTry = probeCfH2Once(domains.take(2), TlsSplitMode.TLS_RECORD)
-        return if (splitTry.ok) splitTry else first
-    }
 
     private suspend fun probeCfWsOnce(
         domains: List<String>,
@@ -251,22 +253,21 @@ object RouteDiagnostics {
         if (!secure) {
             return@coroutineScope probeCfWsOnce(domains, secure = false, mode = TlsSplitMode.OFF)
         }
-        val preferredMode = when {
-            requestedSplitMode.isSplitting -> requestedSplitMode
-            requestedSplitMode == TlsSplitMode.AUTO ->
-                RouteAutoTuner.latestActiveSplitMode?.takeIf { it.isSplitting } ?: TlsSplitMode.OFF
-            else -> TlsSplitMode.OFF
+        if (requestedSplitMode != TlsSplitMode.AUTO) {
+            val fixedMode = if (requestedSplitMode.isSplitting) requestedSplitMode else TlsSplitMode.OFF
+            return@coroutineScope probeCfWsOnce(domains, secure = true, mode = fixedMode)
         }
-        val first = probeCfWsOnce(domains, secure = true, mode = preferredMode)
-        if (first.ok || requestedSplitMode != TlsSplitMode.AUTO) {
-            return@coroutineScope first
-        }
-        // In AUTO mode, test TLS Split strategies in parallel if plain TLS 443 failed
-        val splitCandidates = listOf(TlsSplitMode.TLS_RECORD, TlsSplitMode.SNI, TlsSplitMode.HEADER_2B)
-            .filter { it != preferredMode }
-        val splitHits = splitCandidates.map { m ->
+        // In AUTO mode, test plain TLS and all TLS Split strategies simultaneously in one parallel pass
+        val plainTask = async(Dispatchers.IO) { probeCfWsOnce(domains, secure = true, mode = TlsSplitMode.OFF) }
+        val splitTasks = listOf(TlsSplitMode.TLS_RECORD, TlsSplitMode.SNI, TlsSplitMode.HEADER_2B).map { m ->
             async(Dispatchers.IO) { probeCfWsOnce(domains.take(2), secure = true, mode = m) }
-        }.awaitAll()
-        splitHits.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE } ?: first
+        }
+        val plain = plainTask.await()
+        val bestSplit = splitTasks.awaitAll().filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
+        when {
+            plain.ok && (bestSplit == null || (plain.latencyMs ?: Long.MAX_VALUE) <= (bestSplit.latencyMs ?: Long.MAX_VALUE) + 300L) -> plain
+            bestSplit != null -> bestSplit
+            else -> plain
+        }
     }
 }

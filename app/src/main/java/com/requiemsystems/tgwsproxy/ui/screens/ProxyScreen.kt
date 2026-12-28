@@ -6,12 +6,17 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -40,6 +47,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,6 +72,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -84,9 +94,13 @@ import com.requiemsystems.tgwsproxy.core.RouteProbeResult
 import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveEase
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveEffectsSpring
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveIconTileButton
 import com.requiemsystems.tgwsproxy.ui.components.ExpressivePowerTile
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSegmentedRow
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveShapeSpring
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSpatialSpring
 import com.requiemsystems.tgwsproxy.ui.components.ExternalLinks
 import com.requiemsystems.tgwsproxy.ui.components.MonoTag
 import com.requiemsystems.tgwsproxy.ui.components.RouteBadgePill
@@ -104,7 +118,7 @@ fun ProxyScreen(
     settingsStore: SettingsStore,
     isIgnoringBattery: Boolean,
     onRequestBatteryExemption: () -> Unit,
-    bottomContentPadding: PaddingValues
+    contentPadding: PaddingValues
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -128,6 +142,7 @@ fun ProxyScreen(
 
     var isStarting by remember { mutableStateOf(false) }
     var applyMode by rememberSaveable { mutableStateOf("packages") }
+    var showConnectSheet by remember { mutableStateOf(false) }
     var showDiagnosticsSheet by remember { mutableStateOf(false) }
     var isProbing by remember { mutableStateOf(false) }
     var probeResults by remember { mutableStateOf<List<RouteProbeResult>>(emptyList()) }
@@ -241,32 +256,37 @@ fun ProxyScreen(
     val cs = MaterialTheme.colorScheme
     val heroBg by animateColorAsState(
         targetValue = if (isVerifiedRunning) {
-            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.42f)
+            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.48f)
         } else {
-            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.22f)
+            cs.surfaceContainer
         },
-        animationSpec = tween(260, easing = ExpressiveEase),
+        animationSpec = ExpressiveEffectsSpring,
         label = "hero_card_bg"
     )
-    val heroBorder by animateColorAsState(
-        targetValue = if (isVerifiedRunning) {
-            cs.primary.copy(alpha = 0.45f)
-        } else {
-            cs.primary.copy(alpha = 0.24f)
-        },
-        animationSpec = tween(260, easing = ExpressiveEase),
-        label = "hero_card_border"
+    val heroCorner by animateDpAsState(
+        targetValue = if (isVerifiedRunning) 26.dp else 32.dp,
+        animationSpec = ExpressiveShapeSpring,
+        label = "hero_card_corner"
     )
+    val autoTuneSummaryFlow = remember {
+        ProxyService.liveMetrics
+            .map { it.autoTuneSummary }
+            .distinctUntilChanged()
+    }
+    val liveAutoTuneSummary by autoTuneSummaryFlow.collectAsStateWithLifecycle(initialValue = null)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = 12.dp, bottom = bottomContentPadding.calculateBottomPadding() + 8.dp),
+            .padding(
+                top = contentPadding.calculateTopPadding() + 12.dp,
+                bottom = contentPadding.calculateBottomPadding() + 12.dp
+            ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Header: title left, Material You accented mode tag right
+        // Header: title left, borderless tonal mode tag right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -306,11 +326,10 @@ fun ProxyScreen(
             )
         }
 
-        // ─── Card 1: Tunnel Control (Accented Material You Hero Panel) ───
+        // ─── Card 1: Expressive Borderless Hero Control Surface ───
         ExpressiveCard(
-            accented = true,
             containerColor = heroBg,
-            borderColor = heroBorder,
+            shape = RoundedCornerShape(heroCorner),
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -335,10 +354,88 @@ fun ProxyScreen(
                 }
             )
 
-            HorizontalDivider(color = cs.primary.copy(alpha = 0.16f))
+            AnimatedVisibility(
+                visible = isVerifiedRunning,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val tuneText = liveAutoTuneSummary
+                    if (!tuneText.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = cs.surface.copy(alpha = 0.40f),
+                            contentColor = cs.onSurface
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(cs.primary)
+                                )
+                                Text(
+                                    text = stringResource(R.string.telemetry_auto_tuned, tuneText),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = cs.surface.copy(alpha = 0.40f),
+                        contentColor = cs.onSurfaceVariant
+                    ) {
+                        Text(
+                            text = stringResource(R.string.pool_short, settings.poolSize),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
 
-            // Primary action: Connect in Telegram
-            Button(
+        // ─── Compact Split-Action Row: inactive circles/pill -> active rounded squares ───
+        val connectInteraction = remember { MutableInteractionSource() }
+        val connectPressed by connectInteraction.collectIsPressedAsState()
+        val connectCorner by animateDpAsState(
+            targetValue = when {
+                connectPressed -> 14.dp
+                isRunning -> 18.dp
+                else -> 26.dp
+            },
+            animationSpec = ExpressiveShapeSpring,
+            label = "connect_btn_corner"
+        )
+        val connectScale by animateFloatAsState(
+            targetValue = if (connectPressed) 0.97f else 1f,
+            animationSpec = ExpressiveSpatialSpring,
+            label = "connect_btn_scale"
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilledTonalButton(
                 onClick = {
                     if (applyMode == "packages") {
                         ExternalLinks.applyToTelegramPackages(context, tgProxyUri, httpsProxyUri)
@@ -347,13 +444,19 @@ fun ProxyScreen(
                     }
                 },
                 enabled = isRunning,
+                interactionSource = connectInteraction,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = cs.primary,
-                    contentColor = cs.onPrimary
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 52.dp)
+                    .graphicsLayer {
+                        scaleX = connectScale
+                        scaleY = connectScale
+                    },
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                shape = RoundedCornerShape(connectCorner),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = cs.secondaryContainer,
+                    contentColor = cs.onSecondaryContainer
                 )
             ) {
                 Icon(
@@ -365,84 +468,170 @@ fun ProxyScreen(
                 Text(
                     text = stringResource(R.string.apply_in_telegram),
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-
-            ExpressiveSegmentedRow(
-                items = applyModes,
-                selected = applyMode,
-                onSelect = { applyMode = it },
-                height = 42.dp
-            )
-
-            // Copyable URI strip with Material You primary copy icon
-            Surface(
+            ExpressiveIconTileButton(
+                icon = Icons.Rounded.ContentCopy,
+                contentDescription = stringResource(R.string.copy),
                 onClick = {
                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cb.setPrimaryClip(ClipData.newPlainText("TG WS Proxy", tgProxyUri))
                     Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
                 },
-                shape = RoundedCornerShape(12.dp),
-                color = cs.surfaceContainerHigh,
-                border = BorderStroke(1.dp, hairlineColor()),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = tgProxyUri,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = stringResource(R.string.copy),
-                        tint = cs.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+                containerColor = cs.surfaceContainerHigh,
+                contentColor = cs.primary
+            )
+            ExpressiveIconTileButton(
+                icon = Icons.Rounded.Tune,
+                contentDescription = stringResource(R.string.connect_options_title),
+                active = showConnectSheet,
+                onClick = { showConnectSheet = true },
+                containerColor = if (showConnectSheet) cs.primaryContainer else cs.surfaceContainerHigh,
+                contentColor = if (showConnectSheet) cs.onPrimaryContainer else cs.onSurfaceVariant
+            )
         }
 
-        // ─── Card 2: Pre-unslop Traffic Parameters Monitor (3 metric tiles + active routes) ───
+        // ─── Card 2: Borderless Tonal Traffic Telemetry Monitor ───
         LiveTelemetryCard(
-            isRunning = isVerifiedRunning,
-            poolSize = settings.poolSize
+            isRunning = isVerifiedRunning
         )
 
-        // Secondary action: Route Diagnostics (Material You tonal button)
-        FilledTonalButton(
+        // Secondary action: Route Diagnostics (pill resting -> rounded square pressed)
+        val diagInteraction = remember { MutableInteractionSource() }
+        val diagPressed by diagInteraction.collectIsPressedAsState()
+        val diagCorner by animateDpAsState(
+            targetValue = if (diagPressed || showDiagnosticsSheet) 16.dp else 27.dp,
+            animationSpec = ExpressiveShapeSpring,
+            label = "diag_row_corner"
+        )
+        val diagScale by animateFloatAsState(
+            targetValue = if (diagPressed) 0.98f else 1f,
+            animationSpec = ExpressiveSpatialSpring,
+            label = "diag_row_scale"
+        )
+        Surface(
             onClick = runDiagnostics,
+            interactionSource = diagInteraction,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
-            shape = RoundedCornerShape(16.dp)
+                .height(56.dp)
+                .graphicsLayer {
+                    scaleX = diagScale
+                    scaleY = diagScale
+                },
+            shape = RoundedCornerShape(diagCorner),
+            color = cs.surfaceContainer,
+            contentColor = cs.onSurface
         ) {
-            Icon(
-                imageVector = Icons.Rounded.NetworkCheck,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.check_routes),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.NetworkCheck,
+                    contentDescription = null,
+                    tint = cs.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.check_routes),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = null,
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+
+    if (showConnectSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showConnectSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = cs.surfaceContainerLow,
+            contentColor = cs.onSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.connect_options_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = cs.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.connect_options_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant
+                )
+                ExpressiveSegmentedRow(
+                    items = applyModes,
+                    selected = applyMode,
+                    onSelect = { applyMode = it }
+                )
+                Surface(
+                    onClick = {
+                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("TG WS Proxy", tgProxyUri))
+                        Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = cs.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = tgProxyUri,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = stringResource(R.string.copy),
+                            tint = cs.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Button(
+                    onClick = { showConnectSheet = false },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text(stringResource(R.string.understood))
+                }
+            }
         }
     }
 
@@ -486,7 +675,7 @@ private fun TunnelControlHeaderRow(
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = statusText,
@@ -504,67 +693,51 @@ private fun TunnelControlHeaderRow(
         ExpressivePowerTile(
             isRunning = isVerifiedRunning,
             isConnecting = isConnecting,
-            onClick = onToggle
+            onClick = onToggle,
+            contentDescriptionText = stringResource(
+                if (isVerifiedRunning || isConnecting) R.string.action_stop else R.string.action_start
+            ),
+            stateDescriptionText = statusText
         )
     }
 }
 
 /**
- * Restored pre-unslop Traffic Telemetry Card:
- * - 3 compact parameter tiles: ↑ Скорость (+ total), ↓ Скорость (+ total), Сессии (+ H2)
- * - Active routes strip with Material You accented pills
+ * Borderless tonal Traffic Telemetry Card:
+ * - 3 compact parameter tiles: ↑ Отдача (+ total), ↓ Загрузка (+ total), Сессии (+ H2)
+ * - Active routes strip with borderless Material You pills
  * - Collects `ProxyService.liveMetrics` internally so 1s updates never recompose parent screens
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LiveTelemetryCard(
-    isRunning: Boolean,
-    poolSize: Int
+    isRunning: Boolean
 ) {
     val metrics by ProxyService.liveMetrics.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
 
     ExpressiveCard(
-        accented = true,
-        contentPadding = PaddingValues(18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         ExpressiveSectionHeader(
             title = stringResource(R.string.telemetry_speed),
-            icon = Icons.Rounded.Speed,
-            trailing = {
-                Surface(
-                    shape = CircleShape,
-                    color = cs.primaryContainer,
-                    contentColor = cs.onPrimaryContainer,
-                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.22f))
-                ) {
-                    Text(
-                        text = stringResource(R.string.pool_short, poolSize),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
+            icon = Icons.Rounded.Speed
         )
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             TelemetryTile(
-                label = "↑ ${stringResource(R.string.telemetry_speed)}",
+                label = "↑ ${stringResource(R.string.telemetry_up)}",
                 value = ProxyConstants.humanSpeed(metrics.speedUpBps),
                 subValue = ProxyConstants.humanBytes(metrics.bytesUp),
                 accentValue = isRunning && metrics.speedUpBps > 0L,
                 modifier = Modifier.weight(1f)
             )
             TelemetryTile(
-                label = "↓ ${stringResource(R.string.telemetry_speed)}",
+                label = "↓ ${stringResource(R.string.telemetry_down)}",
                 value = ProxyConstants.humanSpeed(metrics.speedDownBps),
                 subValue = ProxyConstants.humanBytes(metrics.bytesDown),
                 accentValue = isRunning && metrics.speedDownBps > 0L,
@@ -575,31 +748,18 @@ private fun LiveTelemetryCard(
                 value = metrics.activeConnections.toString(),
                 subValue = "H2: ${metrics.h2Connections}",
                 accentValue = isRunning && metrics.activeConnections > 0L,
-                modifier = Modifier.weight(0.78f)
+                modifier = Modifier.weight(0.76f)
             )
         }
 
-        HorizontalDivider(color = cs.primary.copy(alpha = 0.14f))
+        HorizontalDivider(color = hairlineColor())
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = stringResource(R.string.telemetry_routes),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = cs.onSurfaceVariant
-                )
-                val tuneSummary = metrics.autoTuneSummary
-                if (isRunning && !tuneSummary.isNullOrBlank()) {
-                    MonoTag(
-                        text = stringResource(R.string.telemetry_auto_tuned, tuneSummary),
-                        accented = true
-                    )
-                }
-            }
+            Text(
+                text = stringResource(R.string.telemetry_routes),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurfaceVariant
+            )
             if (metrics.activeRoutes.isEmpty()) {
                 Text(
                     text = stringResource(R.string.telemetry_no_routes),
@@ -631,17 +791,13 @@ private fun TelemetryTile(
     val cs = MaterialTheme.colorScheme
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        color = cs.surfaceContainer,
-        contentColor = cs.onSurface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (accentValue) cs.primary.copy(alpha = 0.28f) else hairlineColor()
-        )
+        shape = RoundedCornerShape(18.dp),
+        color = cs.surfaceContainerHigh,
+        contentColor = cs.onSurface
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = label,
@@ -682,22 +838,21 @@ private fun RouteFailureHintBanner(
 ) {
     val cs = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = cs.errorContainer,
         contentColor = cs.onErrorContainer,
-        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.30f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.ErrorOutline,
@@ -718,8 +873,7 @@ private fun RouteFailureHintBanner(
                     )
                 }
                 IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
+                    onClick = onDismiss
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -731,8 +885,8 @@ private fun RouteFailureHintBanner(
             }
             Button(
                 onClick = onDiagnoseClick,
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = cs.error,
                     contentColor = cs.onError
@@ -758,10 +912,9 @@ private fun RouteFailureHintBanner(
 private fun BatteryExemptionBanner(onAllowClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = cs.tertiaryContainer,
         contentColor = cs.onTertiaryContainer,
-        border = BorderStroke(1.dp, cs.tertiary.copy(alpha = 0.28f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -857,20 +1010,16 @@ private fun RouteDiagnosticsSheetContent(
                 results.filter { it.ok }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
             }
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(16.dp),
                 color = if (bestWorking != null) cs.primaryContainer else cs.surfaceContainerHigh,
-                border = BorderStroke(
-                    1.dp,
-                    if (bestWorking != null) cs.primary.copy(alpha = 0.30f) else hairlineColor()
-                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
                         imageVector = if (bestWorking != null) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
@@ -903,17 +1052,16 @@ private fun RouteDiagnosticsSheetContent(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 results.forEach { res ->
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = cs.surfaceContainer,
-                        border = BorderStroke(1.dp, hairlineColor()),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Icon(
                                 imageVector = if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,

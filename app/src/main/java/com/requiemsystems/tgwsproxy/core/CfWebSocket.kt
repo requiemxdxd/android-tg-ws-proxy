@@ -1,10 +1,17 @@
 package com.requiemsystems.tgwsproxy.core
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,15 +58,24 @@ class CfBalancer {
      * the lowest-latency Cloudflare domain immediately, keeping remaining domains as ordered backups.
      */
     @Synchronized
-    fun applyRankedDomains(fastestFirst: List<String>) {
+    fun applyRankedDomains(fastestFirst: List<String>, preserveExisting: Boolean = false) {
         val valid = fastestFirst.filter { it in domains }.distinct()
         if (valid.isEmpty()) return
         val rest = domains.filter { it !in valid }
         rankedOrder = valid + rest
         val best = valid.first()
-        dcLastSwitchMonoMs.clear()
-        for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
-            dcToDomain[dcId] = best
+        if (!preserveExisting) {
+            dcLastSwitchMonoMs.clear()
+            for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
+                dcToDomain[dcId] = best
+            }
+        } else {
+            for (dcId in intArrayOf(1, 2, 3, 4, 5, 203)) {
+                val current = dcToDomain[dcId]
+                if (current == null || current !in valid) {
+                    dcToDomain[dcId] = best
+                }
+            }
         }
     }
 
@@ -230,25 +246,47 @@ class CfDomainManager(
 object CfWebSocket {
     private const val CF_TIMEOUT_COOLDOWN_MS = 30_000L
     private const val CF_GLOBAL_COOLDOWN_MS = 60_000L
+    private const val CF_TLS_PORT_BLOCK_MS = 120_000L
+    private const val CF_TLS_TIMEOUT_THRESHOLD = 2
     private const val CF_FAILURE_THRESHOLD = 3
-    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(2_000L, 2_000L, 3_000L, 4_000L)
+    private const val PARALLEL_WAVE_SIZE = 3
+    private const val WAVE_STAGGER_MS = 120L
+    private const val PORT80_HEDGE_STAGGER_MS = 280L
+    private val CF_CONNECT_TIMEOUTS_MS = longArrayOf(1_800L, 2_000L, 2_500L, 3_500L)
 
     private val cfTimeoutUntil = ConcurrentHashMap<Pair<String, Boolean>, Long>()
     private val tlsSuccessCount = AtomicInteger(0)
     private val noTlsSuccessCount = AtomicInteger(0)
     private val consecutiveCfFailures = AtomicInteger(0)
+    private val consecutiveTlsTimeouts = AtomicInteger(0)
     @Volatile
     private var cfGlobalCooldownUntilMs: Long = 0L
+    @Volatile
+    private var cfTlsBlockedUntilMs: Long = 0L
 
     fun resetTimeouts() {
         cfTimeoutUntil.clear()
         tlsSuccessCount.set(0)
         noTlsSuccessCount.set(0)
         consecutiveCfFailures.set(0)
+        consecutiveTlsTimeouts.set(0)
         cfGlobalCooldownUntilMs = 0L
+        cfTlsBlockedUntilMs = 0L
     }
 
-    fun cfPrefersTls(): Boolean = tlsSuccessCount.get() >= noTlsSuccessCount.get()
+    fun isCfTlsBlocked(): Boolean = nowMonotonicMs() < cfTlsBlockedUntilMs
+
+    fun markTlsPortBlocked(durationMs: Long = CF_TLS_PORT_BLOCK_MS) {
+        cfTlsBlockedUntilMs = maxOf(cfTlsBlockedUntilMs, nowMonotonicMs() + durationMs)
+        preferPort80Now()
+    }
+
+    fun clearTlsPortBlock() {
+        cfTlsBlockedUntilMs = 0L
+        consecutiveTlsTimeouts.set(0)
+    }
+
+    fun cfPrefersTls(): Boolean = !isCfTlsBlocked() && tlsSuccessCount.get() >= noTlsSuccessCount.get()
 
     fun preferPort80Now() {
         val currentTls = tlsSuccessCount.get()
@@ -256,6 +294,7 @@ object CfWebSocket {
     }
 
     fun preferTlsNow() {
+        clearTlsPortBlock()
         val currentNoTls = noTlsSuccessCount.get()
         tlsSuccessCount.set(currentNoTls + 2)
     }
@@ -300,6 +339,45 @@ object CfWebSocket {
 
     private fun nowMonotonicMs(): Long = System.nanoTime() / 1_000_000L
 
+    private data class AttemptSpec(
+        val name: String,
+        val host: String,
+        val useTls: Boolean,
+        val staggerMs: Long
+    )
+
+    private fun recordAttemptTimeout(
+        key: Pair<String, Boolean>,
+        host: String,
+        label: String,
+        dcBadge: String,
+        retryAt: Long?
+    ) {
+        val useTls = key.second
+        if (useTls && consecutiveTlsTimeouts.incrementAndGet() >= CF_TLS_TIMEOUT_THRESHOLD) {
+            markTlsPortBlocked()
+        }
+        val now = nowMonotonicMs()
+        if (retryAt != null || !cfTimeoutUntil.containsKey(key)) {
+            for ((oldKey, until) in cfTimeoutUntil.entries.toList()) {
+                if (until != Long.MAX_VALUE && until + CF_TIMEOUT_COOLDOWN_MS <= now) {
+                    cfTimeoutUntil.remove(oldKey, until)
+                }
+            }
+            cfTimeoutUntil[key] = now + CF_TIMEOUT_COOLDOWN_MS
+            ProxyLogger.warn(
+                "[$label] CF WebSocket timed out (host=$host tls=$useTls); retry in ${CF_TIMEOUT_COOLDOWN_MS / 1000}s",
+                dcBadge = dcBadge,
+                routeBadge = "CF WS"
+            )
+        }
+    }
+
+    /**
+     * Connects to Cloudflare domains using staggered parallel wave racing (Happy Eyeballs style):
+     * launches up to 3 candidate domains concurrently instead of waiting serially in a queue,
+     * immediately cancelling losing sockets as soon as the fastest domain completes HTTP 101.
+     */
     suspend fun connectCfDomains(
         candidates: List<Pair<String, String>>,
         label: String,
@@ -310,94 +388,152 @@ object CfWebSocket {
         bufferSize: Int = 256 * 1024,
         tlsSplitMode: TlsSplitMode = TlsSplitMode.OFF
     ): Pair<RawWebSocket, String>? {
-        val domains = candidates.toMutableList()
-        val retrySingleDomain = secure && domains.size == 1
-        if (retrySingleDomain) {
-            domains.add(domains[0])
+        if (candidates.isEmpty()) return null
+        currentCoroutineContext().ensureActive()
+
+        val effectiveSecure = secure && !isCfTlsBlocked()
+        val tlsFirst = effectiveSecure && cfPrefersTls()
+        val tlsConfirmed = tlsSuccessCount.get() > 0 && consecutiveTlsTimeouts.get() == 0
+
+        // Build prioritized attempt list: wave 1 tests top 3 domains in parallel (plus a staggered
+        // port-80 hedge when TLS hasn't been confirmed yet); wave 2 tests remaining domains in parallel.
+        val filtered = ArrayList<Pair<String, String>>(candidates.size)
+        val now = nowMonotonicMs()
+        for (pair in candidates) {
+            val primaryKey = pair.first to tlsFirst
+            val retryAt = cfTimeoutUntil[primaryKey]
+            if (retryAt != null && now < retryAt) continue
+            filtered.add(pair)
+        }
+        val pool = if (filtered.isNotEmpty()) filtered else candidates.take(PARALLEL_WAVE_SIZE)
+
+        val waves = ArrayList<List<AttemptSpec>>(2)
+        val wave1Domains = pool.take(PARALLEL_WAVE_SIZE)
+        val wave1 = ArrayList<AttemptSpec>(wave1Domains.size + 1)
+        wave1Domains.forEachIndexed { idx, (name, host) ->
+            wave1.add(AttemptSpec(name, host, useTls = tlsFirst, staggerMs = idx * WAVE_STAGGER_MS))
+        }
+        if (effectiveSecure && tlsFirst && !tlsConfirmed) {
+            val hedge = wave1Domains.first()
+            val p80Retry = cfTimeoutUntil[hedge.first to false]
+            if (p80Retry == null || now >= p80Retry) {
+                wave1.add(AttemptSpec(hedge.first, hedge.second, useTls = false, staggerMs = PORT80_HEDGE_STAGGER_MS))
+            }
+        }
+        waves.add(wave1)
+
+        val remainingDomains = pool.drop(PARALLEL_WAVE_SIZE).take(PARALLEL_WAVE_SIZE)
+        if (remainingDomains.isNotEmpty()) {
+            val altTls = if (effectiveSecure) !tlsFirst else false
+            waves.add(
+                remainingDomains.mapIndexed { idx, (name, host) ->
+                    AttemptSpec(name, host, useTls = altTls, staggerMs = idx * WAVE_STAGGER_MS)
+                }
+            )
+        } else if (effectiveSecure && tlsFirst && tlsConfirmed) {
+            // Single-domain or exhausted-TLS fallback wave on port 80
+            val p80Wave = wave1Domains.take(2).mapIndexed { idx, (name, host) ->
+                AttemptSpec(name, host, useTls = false, staggerMs = idx * WAVE_STAGGER_MS)
+            }
+            waves.add(p80Wave)
         }
 
-        var timeouts = 0
-        val tlsFirst = cfPrefersTls()
-
-        for ((index, pair) in domains.withIndex()) {
-            val (name, host) = pair
-            var useTls = secure && (tlsFirst != (timeouts % 2 != 0))
-            if (retrySingleDomain && index == 1 && timeouts == 0) {
-                useTls = !tlsFirst
-            }
-
-            val key = name to useTls
-            val retryAt = cfTimeoutUntil[key]
-            if (retryAt != null) {
-                if (nowMonotonicMs() < retryAt) {
-                    continue
-                }
-                cfTimeoutUntil[key] = Long.MAX_VALUE
-            }
-
-            var ws: RawWebSocket? = null
-            try {
-                val attemptTimeout = minOf(timeoutMs, CF_CONNECT_TIMEOUTS_MS[timeouts])
-                ws = RawWebSocket.connect(
-                    host = host,
-                    domain = host,
-                    timeoutMs = attemptTimeout,
-                    path = path,
-                    secure = useTls,
-                    tlsSplitMode = if (useTls) tlsSplitMode else TlsSplitMode.OFF,
-                    bufferSize = bufferSize
-                )
-            } catch (e: Exception) {
-                val isTimeout = e is SocketTimeoutException || e is TimeoutCancellationException
-                if (isTimeout) {
-                    val now = nowMonotonicMs()
-                    if (retryAt != null || !cfTimeoutUntil.containsKey(key)) {
-                        for ((oldKey, until) in cfTimeoutUntil.entries.toList()) {
-                            if (until != Long.MAX_VALUE && until + CF_TIMEOUT_COOLDOWN_MS <= now) {
-                                cfTimeoutUntil.remove(oldKey, until)
-                            }
-                        }
-                        cfTimeoutUntil[key] = now + CF_TIMEOUT_COOLDOWN_MS
-                        ProxyLogger.warn(
-                            "[$label] CF WebSocket timed out (host=$host tls=$useTls); retry in ${CF_TIMEOUT_COOLDOWN_MS / 1000}s",
-                            dcBadge = dcBadge,
-                            routeBadge = "CF WS"
-                        )
-                    }
-                    timeouts++
-                    if (timeouts >= CF_CONNECT_TIMEOUTS_MS.size) {
-                        break
-                    }
-                    continue
-                } else {
-                    ProxyLogger.warn(
-                        "[$label] CF WebSocket failed (host=$host tls=$useTls): ${e.message ?: e.javaClass.simpleName}",
-                        dcBadge = dcBadge,
-                        routeBadge = "CF WS"
-                    )
-                    ws = null
-                }
-            } finally {
-                if (retryAt != null && cfTimeoutUntil[key] == Long.MAX_VALUE) {
-                    cfTimeoutUntil[key] = retryAt
-                }
-            }
-
-            cfTimeoutUntil.remove(key)
-            if (ws != null) {
-                recordCfSuccess()
-                if (useTls) {
-                    tlsSuccessCount.incrementAndGet()
-                } else {
-                    noTlsSuccessCount.incrementAndGet()
-                }
-                return ws to name
-            }
-
-            if (retrySingleDomain) {
-                break
+        for ((waveIdx, wave) in waves.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val attemptTimeout = minOf(timeoutMs, CF_CONNECT_TIMEOUTS_MS[minOf(waveIdx, CF_CONNECT_TIMEOUTS_MS.lastIndex)])
+            val winner = raceWave(
+                wave = wave,
+                label = label,
+                dcBadge = dcBadge,
+                path = path,
+                attemptTimeoutMs = attemptTimeout,
+                bufferSize = bufferSize,
+                tlsSplitMode = tlsSplitMode
+            )
+            if (winner != null) {
+                return winner
             }
         }
         return null
+    }
+
+    private suspend fun raceWave(
+        wave: List<AttemptSpec>,
+        label: String,
+        dcBadge: String,
+        path: String,
+        attemptTimeoutMs: Long,
+        bufferSize: Int,
+        tlsSplitMode: TlsSplitMode
+    ): Pair<RawWebSocket, String>? = coroutineScope {
+        if (wave.isEmpty()) return@coroutineScope null
+        val winner = CompletableDeferred<Pair<RawWebSocket, String>?>()
+        val remaining = AtomicInteger(wave.size)
+        val jobs = ArrayList<Job>(wave.size)
+
+        for (spec in wave) {
+            val job = launch(Dispatchers.IO) {
+                if (spec.staggerMs > 0L) {
+                    delay(spec.staggerMs)
+                }
+                if (winner.isCompleted) return@launch
+                val key = spec.name to spec.useTls
+                val retryAt = cfTimeoutUntil[key]
+                var ws: RawWebSocket? = null
+                try {
+                    ws = RawWebSocket.connect(
+                        host = spec.host,
+                        domain = spec.host,
+                        timeoutMs = attemptTimeoutMs,
+                        path = path,
+                        secure = spec.useTls,
+                        tlsSplitMode = if (spec.useTls) tlsSplitMode else TlsSplitMode.OFF,
+                        bufferSize = bufferSize
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException && e !is TimeoutCancellationException) {
+                        throw e
+                    }
+                    if (!winner.isCompleted) {
+                        val isTimeout = e is SocketTimeoutException || e is TimeoutCancellationException
+                        if (isTimeout) {
+                            recordAttemptTimeout(key, spec.host, label, dcBadge, retryAt)
+                        } else {
+                            ProxyLogger.warn(
+                                "[$label] CF WebSocket failed (host=${spec.host} tls=${spec.useTls}): ${e.message ?: e.javaClass.simpleName}",
+                                dcBadge = dcBadge,
+                                routeBadge = "CF WS"
+                            )
+                        }
+                    }
+                    ws = null
+                }
+
+                if (ws != null) {
+                    cfTimeoutUntil.remove(key)
+                    if (winner.complete(ws to spec.name)) {
+                        recordCfSuccess()
+                        if (spec.useTls) {
+                            clearTlsPortBlock()
+                            tlsSuccessCount.incrementAndGet()
+                        } else {
+                            noTlsSuccessCount.incrementAndGet()
+                        }
+                    } else {
+                        ws.closeNow()
+                    }
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
+                }
+            }
+            jobs.add(job)
+        }
+
+        val result = try {
+            winner.await()
+        } finally {
+            jobs.forEach { if (!it.isCompleted) it.cancel() }
+        }
+        result
     }
 }

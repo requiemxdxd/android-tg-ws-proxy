@@ -1,6 +1,5 @@
 package com.requiemsystems.tgwsproxy.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,10 +7,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,10 +22,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -242,6 +241,46 @@ internal fun tokenizeInlineMarkdown(text: String): List<InlineToken> {
     return tokens
 }
 
+internal data class MarkdownSection(
+    val heading: MarkdownBlock.Heading?,
+    val body: List<MarkdownBlock>
+)
+
+internal fun groupMarkdownSections(blocks: List<MarkdownBlock>): List<MarkdownSection> {
+    val sections = mutableListOf<MarkdownSection>()
+    var currentHeading: MarkdownBlock.Heading? = null
+    val currentBody = mutableListOf<MarkdownBlock>()
+
+    fun flush() {
+        if (currentHeading != null || currentBody.isNotEmpty()) {
+            sections.add(MarkdownSection(currentHeading, currentBody.toList()))
+            currentHeading = null
+            currentBody.clear()
+        }
+    }
+
+    for (block in blocks) {
+        when (block) {
+            is MarkdownBlock.Heading -> {
+                if (block.level <= 2) {
+                    flush()
+                    currentHeading = block
+                } else {
+                    currentBody.add(block)
+                }
+            }
+            MarkdownBlock.Divider -> {
+                if (currentBody.isNotEmpty() || currentHeading != null) {
+                    flush()
+                }
+            }
+            else -> currentBody.add(block)
+        }
+    }
+    flush()
+    return sections
+}
+
 private fun buildMarkdownAnnotatedString(text: String, cs: ColorScheme): AnnotatedString {
     val tokens = tokenizeInlineMarkdown(text)
     return buildAnnotatedString {
@@ -264,12 +303,13 @@ private fun buildMarkdownAnnotatedString(text: String, cs: ColorScheme): Annotat
                 is InlineToken.Code -> withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        color = cs.primary,
-                        background = cs.surfaceContainerHighest
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        fontFeatureSettings = "tnum",
+                        color = cs.primary
                     )
                 ) {
-                    append(" ${token.text} ")
+                    append(token.text)
                 }
                 is InlineToken.Strikethrough -> withStyle(
                     SpanStyle(
@@ -298,148 +338,241 @@ private fun buildMarkdownAnnotatedString(text: String, cs: ColorScheme): Annotat
     }
 }
 
+/**
+ * Renders Markdown inline text with clean monospace accent spans (no background boxes).
+ */
+@Composable
+private fun MarkdownRichText(
+    text: String,
+    style: TextStyle,
+    color: Color,
+    cs: ColorScheme,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null
+) {
+    val annotated = remember(text, cs) { buildMarkdownAnnotatedString(text, cs) }
+
+    Text(
+        text = annotated,
+        style = style,
+        color = color,
+        fontWeight = fontWeight,
+        modifier = modifier
+    )
+}
+
 @Composable
 fun MarkdownChangelogContent(
     markdown: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    structuredSections: Boolean = true
 ) {
     val cs = MaterialTheme.colorScheme
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        blocks.forEachIndexed { index, block ->
-            when (block) {
-                is MarkdownBlock.Heading -> {
-                    val topPad = if (index == 0) 0.dp else if (block.level <= 2) 6.dp else 4.dp
+    if (structuredSections) {
+        val sections = remember(blocks) { groupMarkdownSections(blocks) }
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            sections.forEach { section ->
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = cs.surfaceContainer,
+                    contentColor = cs.onSurface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        val heading = section.heading
+                        if (heading != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(cs.primary)
+                                )
+                                MarkdownRichText(
+                                    text = heading.text,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onSurface,
+                                    cs = cs
+                                )
+                            }
+                            if (section.body.isNotEmpty()) {
+                                HorizontalDivider(color = hairlineColor())
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            section.body.forEach { block ->
+                                RenderMarkdownBlock(block = block, cs = cs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            blocks.forEachIndexed { index, block ->
+                if (block is MarkdownBlock.Heading) {
+                    val topPad = if (index == 0) 0.dp else if (block.level <= 2) 8.dp else 4.dp
                     val style = when (block.level) {
-                        1 -> MaterialTheme.typography.titleMedium
-                        2 -> MaterialTheme.typography.titleSmall
-                        else -> MaterialTheme.typography.labelLarge
+                        1 -> MaterialTheme.typography.titleLarge
+                        2 -> MaterialTheme.typography.titleMedium
+                        else -> MaterialTheme.typography.titleSmall
                     }
                     val color = if (block.level == 2) cs.primary else cs.onSurface
-                    Text(
-                        text = buildMarkdownAnnotatedString(block.text, cs),
+                    MarkdownRichText(
+                        text = block.text,
                         style = style,
                         fontWeight = FontWeight.SemiBold,
                         color = color,
+                        cs = cs,
                         modifier = Modifier.padding(top = topPad)
                     )
-                }
-
-                is MarkdownBlock.Bullet -> {
-                    val startIndent = (block.indentLevel * 12).dp
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = startIndent),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 7.dp)
-                                .size(if (block.indentLevel == 0) 5.dp else 4.dp)
-                                .clip(CircleShape)
-                                .background(if (block.indentLevel == 0) cs.primary else cs.onSurfaceVariant)
-                        )
-                        Text(
-                            text = buildMarkdownAnnotatedString(block.text, cs),
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                            color = cs.onSurface,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownBlock.Numbered -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(
-                            text = "${block.number}.",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                lineHeight = 19.sp
-                            ),
-                            color = cs.primary
-                        )
-                        Text(
-                            text = buildMarkdownAnnotatedString(block.text, cs),
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                            color = cs.onSurface,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownBlock.Quote -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .height(18.dp)
-                                .clip(CircleShape)
-                                .background(cs.primary.copy(alpha = 0.55f))
-                        )
-                        Text(
-                            text = buildMarkdownAnnotatedString(block.text, cs),
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontStyle = FontStyle.Italic,
-                                lineHeight = 19.sp
-                            ),
-                            color = cs.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                is MarkdownBlock.CodeBlock -> {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = cs.surfaceContainerHighest,
-                        border = BorderStroke(1.dp, hairlineColor()),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = block.code,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                lineHeight = 16.sp
-                            ),
-                            color = cs.onSurface,
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-
-                MarkdownBlock.Divider -> {
-                    HorizontalDivider(
-                        color = hairlineColor(),
-                        modifier = Modifier.padding(vertical = 2.dp)
-                    )
-                }
-
-                is MarkdownBlock.Paragraph -> {
-                    Text(
-                        text = buildMarkdownAnnotatedString(block.text, cs),
-                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                        color = cs.onSurfaceVariant
-                    )
+                } else {
+                    RenderMarkdownBlock(block = block, cs = cs)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RenderMarkdownBlock(
+    block: MarkdownBlock,
+    cs: ColorScheme
+) {
+    when (block) {
+        is MarkdownBlock.Heading -> {
+            MarkdownRichText(
+                text = block.text,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = cs.primary,
+                cs = cs,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        is MarkdownBlock.Bullet -> {
+            val startIndent = (block.indentLevel * 14).dp
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = startIndent),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .size(if (block.indentLevel == 0) 6.dp else 5.dp)
+                        .clip(CircleShape)
+                        .background(if (block.indentLevel == 0) cs.primary else cs.onSurfaceVariant)
+                )
+                MarkdownRichText(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                    color = cs.onSurface,
+                    cs = cs,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MarkdownBlock.Numbered -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = "${block.number}.",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 22.sp
+                    ),
+                    color = cs.primary
+                )
+                MarkdownRichText(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                    color = cs.onSurface,
+                    cs = cs,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MarkdownBlock.Quote -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = cs.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                MarkdownRichText(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontStyle = FontStyle.Italic,
+                        lineHeight = 21.sp
+                    ),
+                    color = cs.onSurfaceVariant,
+                    cs = cs,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        is MarkdownBlock.CodeBlock -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = cs.surfaceContainerHighest,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = block.code,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 18.sp
+                    ),
+                    color = cs.onSurface,
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp)
+                )
+            }
+        }
+
+        MarkdownBlock.Divider -> {
+            HorizontalDivider(
+                color = hairlineColor(),
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
+        }
+
+        is MarkdownBlock.Paragraph -> {
+            MarkdownRichText(
+                text = block.text,
+                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                color = cs.onSurfaceVariant,
+                cs = cs
+            )
         }
     }
 }

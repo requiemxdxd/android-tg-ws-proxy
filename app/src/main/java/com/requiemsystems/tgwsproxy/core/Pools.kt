@@ -1,5 +1,6 @@
 package com.requiemsystems.tgwsproxy.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,11 +32,14 @@ class WsPool(
     private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 60_000L
-        private const val WS_POOL_CHECK_INTERVAL_MS = 15_000L
+        private const val WS_POOL_MAX_AGE_MS = 18_000L
+        private const val WS_POOL_CHECK_INTERVAL_MS = 8_000L
         private const val WS_POOL_IDLE_CHECK_MS = 30_000L
         private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
         private const val REFILL_BACKOFF_MAX_MS = 20 * 60_000L
+        private const val STALL_WINDOW_MS = 30_000L
+        private const val STALL_QUARANTINE_THRESHOLD = 2
+        private const val STALL_QUARANTINE_MS = 180_000L
     }
 
     data class Key(val dc: Int, val isMedia: Boolean, val isTestDc: Boolean) {
@@ -51,10 +55,66 @@ class WsPool(
     private val refillFailures = HashMap<Key, Int>()
     private val refillAfterMs = HashMap<Key, Long>()
     private val tryFrontingFirst = AtomicBoolean(false)
+    @Volatile
+    private var quarantinedUntilMs: Long = 0L
+    private var stallCount = 0
+    private var stallWindowStartMs = 0L
+
+    fun isQuarantined(): Boolean = monotonicMs() < quarantinedUntilMs
+
+    /**
+     * Called when an active WS Pool session (149.154.167.220) silently blackholes traffic
+     * (zombie-no-reply / upload-write-stall / zero-byte immediate close). After repeated stalls
+     * within 30s, quarantines direct WS Pool for 3 minutes and flushes poisoned idle sockets
+     * so traffic routes straight to working Cloudflare tunnels without 8-20s stalls per retry.
+     */
+    suspend fun reportSessionStall(reason: String) {
+        val now = monotonicMs()
+        var flushed: List<RawWebSocket> = emptyList()
+        var jobsToCancel: List<Job> = emptyList()
+        var enteredQuarantine = false
+
+        mutex.withLock {
+            if (stallWindowStartMs == 0L || (now - stallWindowStartMs) > STALL_WINDOW_MS) {
+                stallWindowStartMs = now
+                stallCount = 1
+            } else {
+                stallCount++
+            }
+            val threshold = if (CfWebSocket.isCfTlsBlocked()) 1 else STALL_QUARANTINE_THRESHOLD
+            if (stallCount >= threshold) {
+                val wasQuarantined = now < quarantinedUntilMs
+                quarantinedUntilMs = now + STALL_QUARANTINE_MS
+                stallCount = 0
+                stallWindowStartMs = 0L
+                if (!wasQuarantined) {
+                    enteredQuarantine = true
+                    jobsToCancel = refilling.values + rotating.values
+                    val list = ArrayList<RawWebSocket>()
+                    for (bucket in idle.values) {
+                        for (e in bucket) list.add(e.ws)
+                        bucket.clear()
+                    }
+                    flushed = list
+                    refilling.clear()
+                    rotating.clear()
+                }
+            }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        flushed.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
+        if (enteredQuarantine) {
+            ProxyLogger.info(
+                "Прямой WS Pool режется провайдером ($reason) — переход на Cloudflare на ${STALL_QUARANTINE_MS / 60_000} мин",
+                routeBadge = "WS Pool",
+                essential = true
+            )
+        }
+    }
 
     suspend fun get(dc: Int, isMedia: Boolean, isTestDc: Boolean = false): RawWebSocket? {
         val targetIp = config.resolveDirectTarget(dc, isMedia)
-        if (targetIp == null || config.poolSize <= 0) {
+        if (targetIp == null || config.poolSize <= 0 || isQuarantined()) {
             return null
         }
         val key = Key(dc, isMedia, isTestDc)
@@ -95,6 +155,7 @@ class WsPool(
     }
 
     suspend fun warmup() {
+        if (isQuarantined()) return
         var count = 0
         mutex.withLock {
             val distinctDcs = config.dcRedirects.keys.map { kotlin.math.abs(it) }.distinct()
@@ -133,11 +194,14 @@ class WsPool(
                 for (e in bucket) stale.add(e.ws)
                 bucket.clear()
             }
-            val blockedAll = refillFailures.isNotEmpty() && refillFailures.values.all { it >= 2 }
-            if (!blockedAll) {
-                refillFailures.entries.removeAll { it.value < 2 }
-                refillAfterMs.entries.removeAll { (k, _) -> (refillFailures[k] ?: 0) < 2 }
-                shouldWarm = true
+            val distinctDcs = config.dcRedirects.keys.map { kotlin.math.abs(it) }.distinct()
+            for (dc in distinctDcs) {
+                for (isMedia in booleanArrayOf(false, true)) {
+                    val key = Key(dc, isMedia, config.forceTestDc)
+                    if ((refillFailures[key] ?: 0) == 0) {
+                        shouldWarm = true
+                    }
+                }
             }
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
@@ -180,17 +244,20 @@ class WsPool(
             refillFailures.clear()
             refillAfterMs.clear()
             tryFrontingFirst.set(false)
+            quarantinedUntilMs = 0L
+            stallCount = 0
+            stallWindowStartMs = 0L
         }
         jobs.forEach { it.cancel() }
         sockets.forEach { it.closeNow() }
     }
 
     private fun isStale(entry: Entry, nowMs: Long): Boolean {
-        return (nowMs - entry.createdMs) >= WS_POOL_MAX_AGE_MS || entry.ws.isClosed
+        return (nowMs - entry.createdMs) >= WS_POOL_MAX_AGE_MS || !entry.ws.isHealthyForPool()
     }
 
     private fun scheduleRefillLocked(key: Key, targetIp: String, domains: List<String>) {
-        if (config.poolSize <= 0 || !scope.isActive || isIdleProvider()) return
+        if (config.poolSize <= 0 || !scope.isActive || isIdleProvider() || isQuarantined()) return
         scheduleRotationLocked(key, targetIp, domains)
         val now = monotonicMs()
         if (refilling[key]?.isActive == true || now < (refillAfterMs[key] ?: 0L)) {
@@ -213,20 +280,32 @@ class WsPool(
     private suspend fun runRefill(key: Key, targetIp: String, domains: List<String>) {
         val currentJob = kotlin.coroutines.coroutineContext[Job]
         try {
-            val needed = mutex.withLock {
+            val (currentSize, needed) = mutex.withLock {
                 val bucket = idle.getOrPut(key) { ArrayDeque() }
-                config.poolSize - bucket.size
+                bucket.size to (config.poolSize - bucket.size)
             }
             if (needed <= 0) return
 
             val path = if (key.isTestDc) ProxyConstants.WS_PATH_TEST else ProxyConstants.WS_PATH
-            val results = coroutineScope {
-                (0 until needed).map {
-                    async(Dispatchers.IO) { connectOne(targetIp, domains, path, key.badge()) }
-                }.awaitAll()
+            val connectedList = if (needed > 1 && currentSize == 0) {
+                val probe = connectOne(targetIp, domains, path, key.badge())
+                if (probe == null) {
+                    emptyList()
+                } else {
+                    val rest = coroutineScope {
+                        (0 until (needed - 1)).map {
+                            async(Dispatchers.IO) { connectOne(targetIp, domains, path, key.badge()) }
+                        }.awaitAll().filterNotNull()
+                    }
+                    listOf(probe) + rest
+                }
+            } else {
+                coroutineScope {
+                    (0 until needed).map {
+                        async(Dispatchers.IO) { connectOne(targetIp, domains, path, key.badge()) }
+                    }.awaitAll().filterNotNull()
+                }
             }
-
-            val connectedList = results.filterNotNull()
             val unused = ArrayList<RawWebSocket>()
             mutex.withLock {
                 if (refilling[key] !== currentJob) {
@@ -255,8 +334,9 @@ class WsPool(
                 } else {
                     val failures = (refillFailures[key] ?: 0) + 1
                     refillFailures[key] = failures
+                    val baseBackoff = if (CfWebSocket.isCfTlsBlocked()) 8_000L else REFILL_BACKOFF_INITIAL_MS
                     val delayMs = min(
-                        (REFILL_BACKOFF_INITIAL_MS * 2.0.pow(min(failures - 1, 12))).toLong(),
+                        (baseBackoff * 2.0.pow(min(failures - 1, 12))).toLong(),
                         REFILL_BACKOFF_MAX_MS
                     )
                     refillAfterMs[key] = now + delayMs
@@ -351,7 +431,7 @@ class WsPool(
                     val ws = RawWebSocket.connect(
                         host = targetIp,
                         domain = domain,
-                        timeoutMs = if (fronted) 7_000L else 8_000L,
+                        timeoutMs = if (fronted) 3_500L else 4_000L,
                         path = path,
                         sni = if (fronted) ProxyConstants.FRONTING_SNI else null,
                         secure = true,
@@ -368,6 +448,7 @@ class WsPool(
                     )
                     return ws
                 } catch (e: Exception) {
+                    if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     stats.wsErrors.incrementAndGet()
                     ProxyLogger.debug(
                         "WS pool connect $domain$path via $targetIp (fronting=$fronted): ${e.message}",
@@ -388,7 +469,7 @@ class CfWorkerPool(
     private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val WS_POOL_MAX_AGE_MS = 60_000L
+        private const val WS_POOL_MAX_AGE_MS = 35_000L
         private const val WS_POOL_CHECK_INTERVAL_MS = 15_000L
         private const val WS_POOL_IDLE_CHECK_MS = 30_000L
         private const val PER_DC_LIMIT = 1
@@ -466,6 +547,7 @@ class CfWorkerPool(
                     trySecureFirst.set(secure)
                     return ws to workerDomain
                 } catch (e: Exception) {
+                    if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     ProxyLogger.debug(
                         "CF worker connect DC$dc via $workerDomain failed (tls=$secure): ${e.message}",
                         dcBadge = "DC$dc",
@@ -555,12 +637,8 @@ class CfWorkerPool(
                 for (e in bucket) stale.add(e.ws)
                 bucket.clear()
             }
-            val blockedAll = refillFailures.isNotEmpty() && refillFailures.values.all { it >= 2 }
-            if (!blockedAll) {
-                refillFailures.entries.removeAll { it.value < 2 }
-                refillAfterMs.entries.removeAll { (k, _) -> (refillFailures[k] ?: 0) < 2 }
-                shouldWarm = true
-            }
+            val fallbacks = ProxyConstants.DC_DEFAULT_IPS.keys.filter { dc -> !config.dcRedirects.containsKey(dc) }
+            shouldWarm = fallbacks.any { dc -> (refillFailures[dc] ?: 0) == 0 }
         }
         stale.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
         if (shouldWarm && scope.isActive) {
@@ -769,10 +847,12 @@ class CfWsPool(
     private val isIdleProvider: () -> Boolean = { false }
 ) {
     companion object {
-        private const val CF_WS_POOL_MAX_AGE_MS = 60_000L
-        private const val CF_WS_CHECK_INTERVAL_MS = 15_000L
+        // Keep pooled CF WS sockets fresh (<= 14s) because Cloudflare/Telegram WS backends
+        // drop idle pre-init sockets after ~15-20s with an immediate OP_CLOSE on first data frame.
+        private const val CF_WS_POOL_MAX_AGE_MS = 14_000L
+        private const val CF_WS_CHECK_INTERVAL_MS = 7_000L
         private const val CF_WS_IDLE_CHECK_MS = 30_000L
-        private const val CF_WS_PER_DC_TARGET = 2
+        private const val CF_WS_PER_DC_TARGET = 4
         private const val REFILL_BACKOFF_INITIAL_MS = 2_000L
         private const val REFILL_BACKOFF_MAX_MS = 10 * 60_000L
     }
@@ -787,8 +867,33 @@ class CfWsPool(
     private val refillAfterMs = HashMap<Int, Long>()
 
     private fun targetForDc(dc: Int): Int {
-        val cap = if (dc == 2 || dc == 4) CF_WS_PER_DC_TARGET else 1
+        val cap = if (dc == 2 || dc == 4) {
+            CF_WS_PER_DC_TARGET
+        } else {
+            1
+        }
         return min(config.poolSize, cap)
+    }
+
+    suspend fun evictDomain(dc: Int, badDomain: String) {
+        val evicted = ArrayList<RawWebSocket>()
+        mutex.withLock {
+            val bucket = idle[dc] ?: return
+            val kept = ArrayDeque<Entry>(bucket.size)
+            while (bucket.isNotEmpty()) {
+                val entry = bucket.removeFirst()
+                if (entry.domain == badDomain) {
+                    evicted.add(entry.ws)
+                } else {
+                    kept.addLast(entry)
+                }
+            }
+            idle[dc] = kept
+            if (evicted.isNotEmpty()) {
+                scheduleRefillLocked(dc)
+            }
+        }
+        evicted.forEach { ws -> scope.launch(Dispatchers.IO) { ws.closeNow() } }
     }
 
     suspend fun get(dc: Int): Pair<RawWebSocket, String>? {
@@ -801,7 +906,7 @@ class CfWsPool(
             val bucket = idle.getOrPut(dc) { ArrayDeque() }
             while (bucket.isNotEmpty()) {
                 val entry = bucket.removeFirst()
-                if ((now - entry.createdMs) >= CF_WS_POOL_MAX_AGE_MS || entry.ws.isClosed) {
+                if ((now - entry.createdMs) >= CF_WS_POOL_MAX_AGE_MS || !entry.ws.isHealthyForPool()) {
                     stale.add(entry.ws)
                     continue
                 }
@@ -931,7 +1036,7 @@ class CfWsPool(
                     val kept = ArrayDeque<Entry>(bucket.size)
                     while (bucket.isNotEmpty()) {
                         val e = bucket.removeFirst()
-                        if ((now - e.createdMs) >= CF_WS_POOL_MAX_AGE_MS || e.ws.isClosed) {
+                        if ((now - e.createdMs) >= CF_WS_POOL_MAX_AGE_MS || !e.ws.isHealthyForPool()) {
                             expired.add(e.ws)
                         } else {
                             kept.addLast(e)
@@ -986,10 +1091,18 @@ class CfWsPool(
             if (candidates.isEmpty()) return
 
             val connected = coroutineScope {
-                (0 until needed).map {
+                (0 until needed).map { slotIdx ->
                     async(Dispatchers.IO) {
+                        // Spread parallel warm slots across top ranked CF domains so a single
+                        // domain isn't hit with 4+ simultaneous idle sockets.
+                        val rotated = if (candidates.size > 1 && slotIdx > 0) {
+                            val shift = slotIdx % minOf(candidates.size, 3)
+                            candidates.drop(shift) + candidates.take(shift)
+                        } else {
+                            candidates
+                        }
                         CfWebSocket.connectCfDomains(
-                            candidates = candidates,
+                            candidates = rotated,
                             label = "cf-pool",
                             dcBadge = "DC$dc",
                             secure = secure,
@@ -1200,8 +1313,9 @@ class TcpWarmPool(
                 sock.connect(InetSocketAddress(dst, port), 4_000)
                 sock.soTimeout = 0
                 sock
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 runCatching { sock.close() }
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 null
             }
 

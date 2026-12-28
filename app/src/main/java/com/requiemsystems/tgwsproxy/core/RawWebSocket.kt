@@ -1,7 +1,9 @@
 package com.requiemsystems.tgwsproxy.core
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,6 +22,7 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -27,6 +30,7 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlin.coroutines.coroutineContext
 import kotlin.experimental.xor
 
 class TcpConnectTimeoutException(message: String) : SocketTimeoutException(message)
@@ -50,6 +54,7 @@ class WsHandshakeError(
  */
 class RawWebSocket private constructor(
     private val socket: Socket,
+    private val rawSocket: Socket,
     private val input: InputStream,
     private val output: OutputStream
 ) {
@@ -61,19 +66,60 @@ class RawWebSocket private constructor(
     var lastRecvMonoMs: Long = System.nanoTime() / 1_000_000L
         private set
 
+    @Volatile
+    var writeInFlightSinceMs: Long = 0L
+        private set
+
     val isClosed: Boolean
-        get() = closed.get() || socket.isClosed || !socket.isConnected || socket.isInputShutdown || socket.isOutputShutdown
+        get() = closed.get() || socket.isClosed || rawSocket.isClosed ||
+            !socket.isConnected || socket.isInputShutdown || socket.isOutputShutdown
+
+    /**
+     * Checks whether a pooled idle WebSocket is still clean before handing it to a client.
+     * If the upstream server already sent an unsolicited OP_CLOSE frame while idle,
+     * `input.available() > 0` catches it in 0 ms before Telegram wastes an upload chunk on it.
+     */
+    fun isHealthyForPool(): Boolean {
+        if (isClosed) return false
+        return runCatching { input.available() == 0 }.getOrDefault(false)
+    }
+
+    /**
+     * Non-blocking WS PING probe: skips immediately if an upload write currently holds [writeMutex],
+     * eliminating any possibility of deadlocking the session watchdog on a stalled TCP write.
+     */
+    suspend fun trySendPing(): Boolean = withContext(Dispatchers.IO) {
+        if (closed.get()) return@withContext false
+        if (!writeMutex.tryLock()) return@withContext false
+        try {
+            if (closed.get()) return@withContext false
+            val frame = buildFrame(OP_PING, byteArrayOf(0x54, 0x47), mask = true)
+            writeInFlightSinceMs = System.nanoTime() / 1_000_000L
+            output.write(frame)
+            output.flush()
+            true
+        } catch (e: IOException) {
+            closed.set(true)
+            throw e
+        } finally {
+            writeInFlightSinceMs = 0L
+            writeMutex.unlock()
+        }
+    }
 
     suspend fun sendPing() = withContext(Dispatchers.IO) {
         if (closed.get()) throw IOException("WebSocket closed")
         val frame = buildFrame(OP_PING, byteArrayOf(0x54, 0x47), mask = true)
         writeMutex.withLock {
+            writeInFlightSinceMs = System.nanoTime() / 1_000_000L
             try {
                 output.write(frame)
                 output.flush()
             } catch (e: IOException) {
                 closed.set(true)
                 throw e
+            } finally {
+                writeInFlightSinceMs = 0L
             }
         }
     }
@@ -94,12 +140,15 @@ class RawWebSocket private constructor(
         if (closed.get()) throw IOException("WebSocket closed")
         val frame = buildFrame(OP_BINARY, data, mask = true)
         writeMutex.withLock {
+            writeInFlightSinceMs = System.nanoTime() / 1_000_000L
             try {
                 output.write(frame)
                 output.flush()
             } catch (e: IOException) {
                 closed.set(true)
                 throw e
+            } finally {
+                writeInFlightSinceMs = 0L
             }
         }
     }
@@ -107,16 +156,18 @@ class RawWebSocket private constructor(
     suspend fun sendBatch(parts: List<ByteArray>) = withContext(Dispatchers.IO) {
         if (parts.isEmpty()) return@withContext
         if (closed.get()) throw IOException("WebSocket closed")
-        val frames = parts.map { buildFrame(OP_BINARY, it, mask = true) }
         writeMutex.withLock {
+            writeInFlightSinceMs = System.nanoTime() / 1_000_000L
             try {
-                for (frame in frames) {
-                    output.write(frame)
+                for (part in parts) {
+                    output.write(buildFrame(OP_BINARY, part, mask = true))
                 }
                 output.flush()
             } catch (e: IOException) {
                 closed.set(true)
                 throw e
+            } finally {
+                writeInFlightSinceMs = 0L
             }
         }
     }
@@ -150,9 +201,13 @@ class RawWebSocket private constructor(
                 }
                 OP_PING -> {
                     runCatching {
-                        writeMutex.withLock {
-                            output.write(buildFrame(OP_PONG, frame.payload, mask = true))
-                            output.flush()
+                        if (writeMutex.tryLock()) {
+                            try {
+                                output.write(buildFrame(OP_PONG, frame.payload, mask = true))
+                                output.flush()
+                            } finally {
+                                writeMutex.unlock()
+                            }
                         }
                     }
                 }
@@ -182,19 +237,33 @@ class RawWebSocket private constructor(
         if (closed.compareAndSet(false, true)) {
             runCatching {
                 withTimeout(CLOSE_TIMEOUT_MS) {
-                    writeMutex.withLock {
-                        output.write(buildFrame(OP_CLOSE, ByteArray(0), mask = true))
-                        output.flush()
+                    if (writeMutex.tryLock()) {
+                        try {
+                            output.write(buildFrame(OP_CLOSE, ByteArray(0), mask = true))
+                            output.flush()
+                        } finally {
+                            writeMutex.unlock()
+                        }
                     }
                 }
             }
         }
-        runCatching { socket.close() }
+        runCatching { rawSocket.close() }
+        if (socket !== rawSocket) {
+            runCatching { socket.close() }
+        }
     }
 
+    /**
+     * Immediately aborts the underlying kernel TCP socket FIRST so Android Conscrypt SSLSocket
+     * threads blocked in `write()` or `read()` wake up in < 1 ms instead of deadlocking on sslLock.
+     */
     fun closeNow() {
         closed.set(true)
-        runCatching { socket.close() }
+        runCatching { rawSocket.close() }
+        if (socket !== rawSocket) {
+            runCatching { socket.close() }
+        }
     }
 
     companion object {
@@ -241,6 +310,7 @@ class RawWebSocket private constructor(
         internal fun wrapConnectedSocketForTest(socket: Socket): RawWebSocket =
             RawWebSocket(
                 socket = socket,
+                rawSocket = socket,
                 input = BufferedInputStream(socket.getInputStream(), 65536),
                 output = BufferedOutputStream(socket.getOutputStream(), 65536)
             )
@@ -261,7 +331,12 @@ class RawWebSocket private constructor(
             val connectTimeoutMs = timeoutMs.coerceIn(500L, 10_000L).toInt()
             val deadlineMs = System.currentTimeMillis() + timeoutMs
 
-            var activeSocket: Socket? = null
+            val activeSocket = AtomicReference<Socket?>(null)
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { activeSocket.getAndSet(null)?.close() }
+                }
+            }
             try {
                 val resolvedIp = DnsResolver.resolvePreferIpv4(host)
                 val raw: Socket = if (secure && tlsSplitMode.isSplitting) {
@@ -269,7 +344,7 @@ class RawWebSocket private constructor(
                 } else {
                     Socket()
                 }
-                activeSocket = raw
+                activeSocket.set(raw)
                 configureSocket(raw, bufferSize, connectTimeoutMs)
                 try {
                     raw.connect(InetSocketAddress(resolvedIp, port), connectTimeoutMs)
@@ -283,7 +358,7 @@ class RawWebSocket private constructor(
 
                 val transportSocket: Socket = if (secure) {
                     val ssl = sslSocketFactory.createSocket(raw, effectiveSni, port, true) as SSLSocket
-                    activeSocket = ssl
+                    activeSocket.set(ssl)
                     val params: SSLParameters = ssl.sslParameters
                     runCatching {
                         if (!ProxyConstants.isValidIpv4(effectiveSni)) {
@@ -331,7 +406,7 @@ class RawWebSocket private constructor(
                     append("\r\n")
                 }
 
-                val streamBuf = maxOf(65536, bufferSize)
+                val streamBuf = maxOf(131_072, bufferSize)
                 val inp = BufferedInputStream(transportSocket.getInputStream(), streamBuf)
                 val out = BufferedOutputStream(transportSocket.getOutputStream(), streamBuf)
                 out.write(req.toByteArray(Charsets.US_ASCII))
@@ -357,8 +432,14 @@ class RawWebSocket private constructor(
                 val statusCode = if (parts.size >= 2) parts[1].toIntOrNull() ?: 0 else 0
 
                 if (statusCode == 101) {
+                    cancelHandle?.dispose()
+                    activeSocket.set(null)
+                    if (coroutineContext[Job]?.isCancelled == true) {
+                        runCatching { transportSocket.close() }
+                        throw CancellationException("WebSocket connect cancelled")
+                    }
                     transportSocket.soTimeout = 0
-                    return@withContext RawWebSocket(transportSocket, inp, out)
+                    return@withContext RawWebSocket(transportSocket, raw, inp, out)
                 }
 
                 val headers = LinkedHashMap<String, String>()
@@ -378,7 +459,8 @@ class RawWebSocket private constructor(
                     location = headers["location"]
                 )
             } catch (t: Throwable) {
-                activeSocket?.runCatching { close() }
+                cancelHandle?.dispose()
+                activeSocket.getAndSet(null)?.runCatching { close() }
                 throw t
             }
         }

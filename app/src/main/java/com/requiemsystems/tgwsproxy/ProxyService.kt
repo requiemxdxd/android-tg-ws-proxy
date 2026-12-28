@@ -89,6 +89,7 @@ class ProxyService : Service() {
     companion object {
         const val ACTION_START = "com.requiemsystems.tgwsproxy.START"
         const val ACTION_STOP = "com.requiemsystems.tgwsproxy.STOP"
+        const val ACTION_TOGGLE = "com.requiemsystems.tgwsproxy.TOGGLE"
         const val ACTION_RESTART = "com.requiemsystems.tgwsproxy.RESTART"
 
         private const val NOTIFICATION_ID = 101

@@ -47,6 +47,9 @@ class NetworkMonitor(
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val id = network.networkHandle
+            if (activeNetworkId != null && id != activeNetworkId) {
+                return
+            }
             val sig = transportSignature(networkCapabilities)
             if (activeNetworkId == null) {
                 activeNetworkId = id
@@ -100,7 +103,7 @@ class NetworkMonitor(
     private fun scheduleNotify() {
         debounceJob?.cancel()
         debounceJob = scope.launch {
-            delay(500L)
+            delay(800L)
             onNetworkSwitched()
         }
     }

@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +39,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +66,7 @@ import com.requiemsystems.tgwsproxy.LogFilterSettings
 import com.requiemsystems.tgwsproxy.R
 import com.requiemsystems.tgwsproxy.SettingsStore
 import com.requiemsystems.tgwsproxy.core.ProxyLogger
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveShapeSpring
 import com.requiemsystems.tgwsproxy.ui.components.MonoTag
 import com.requiemsystems.tgwsproxy.ui.components.RouteBadgePill
 import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
@@ -76,7 +81,7 @@ import java.util.Locale
 @Composable
 fun LogsScreen(
     settingsStore: SettingsStore,
-    bottomContentPadding: PaddingValues
+    contentPadding: PaddingValues
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -125,22 +130,36 @@ fun LogsScreen(
 
     LaunchedEffect(filteredLogs.size, autoScrollPinned) {
         if (autoScrollPinned && filteredLogs.isNotEmpty()) {
-            listState.animateScrollToItem(filteredLogs.size - 1)
+            val target = filteredLogs.size - 1
+            val current = listState.firstVisibleItemIndex
+            if (target - current > 12) {
+                listState.scrollToItem(target)
+            } else {
+                listState.animateScrollToItem(target)
+            }
         }
     }
 
     val cs = MaterialTheme.colorScheme
     val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = cs.surfaceContainerHigh,
+        labelColor = cs.onSurfaceVariant,
         selectedContainerColor = cs.primaryContainer,
         selectedLabelColor = cs.onPrimaryContainer,
         selectedLeadingIconColor = cs.onPrimaryContainer
+    )
+    val chipBorder = FilterChipDefaults.filterChipBorder(
+        enabled = true,
+        selected = false,
+        borderColor = Color.Transparent,
+        selectedBorderColor = Color.Transparent
     )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp)
-            .padding(top = 12.dp, bottom = bottomContentPadding.calculateBottomPadding() + 4.dp),
+            .padding(top = contentPadding.calculateTopPadding() + 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Header + Material You accented action icons
@@ -156,7 +175,10 @@ fun LogsScreen(
                 style = MaterialTheme.typography.headlineSmall,
                 color = cs.onSurface
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                modifier = Modifier.offset(x = 12.dp)
+            ) {
                 IconButton(onClick = { shareLogsAsFile(context, filteredLogs) }) {
                     Icon(
                         imageVector = Icons.Rounded.Share,
@@ -197,14 +219,24 @@ fun LogsScreen(
             trailingIcon = if (searchQuery.isNotEmpty()) {
                 {
                     IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.clear),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             } else {
                 null
             },
             singleLine = true,
-            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = cs.surfaceContainerHigh,
+                unfocusedContainerColor = cs.surfaceContainerHigh,
+                focusedBorderColor = cs.primary,
+                unfocusedBorderColor = Color.Transparent
+            ),
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -212,6 +244,21 @@ fun LogsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            val infoCorner by animateDpAsState(
+                targetValue = if (filters.showInfo) 12.dp else 20.dp,
+                animationSpec = ExpressiveShapeSpring,
+                label = "chip_info_corner"
+            )
+            val errCorner by animateDpAsState(
+                targetValue = if (filters.showError) 12.dp else 20.dp,
+                animationSpec = ExpressiveShapeSpring,
+                label = "chip_err_corner"
+            )
+            val dbgCorner by animateDpAsState(
+                targetValue = if (filters.showDebug) 12.dp else 20.dp,
+                animationSpec = ExpressiveShapeSpring,
+                label = "chip_dbg_corner"
+            )
             FilterChip(
                 selected = filters.showInfo,
                 onClick = {
@@ -224,7 +271,8 @@ fun LogsScreen(
                     { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 } else null,
                 colors = chipColors,
-                shape = RoundedCornerShape(12.dp),
+                border = chipBorder,
+                shape = RoundedCornerShape(infoCorner),
                 modifier = Modifier.weight(1f)
             )
             FilterChip(
@@ -239,7 +287,8 @@ fun LogsScreen(
                     { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 } else null,
                 colors = chipColors,
-                shape = RoundedCornerShape(12.dp),
+                border = chipBorder,
+                shape = RoundedCornerShape(errCorner),
                 modifier = Modifier.weight(1f)
             )
             FilterChip(
@@ -256,25 +305,30 @@ fun LogsScreen(
                     { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 } else null,
                 colors = chipColors,
-                shape = RoundedCornerShape(12.dp),
+                border = chipBorder,
+                shape = RoundedCornerShape(dbgCorner),
                 modifier = Modifier.weight(1f)
             )
         }
 
-        // Console panel with subtle Material You tonal border
+        // Borderless tonal console panel extending cleanly behind the floating nav bar
         Surface(
             modifier = Modifier.fillMaxSize(),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             color = cs.surfaceContainer,
-            contentColor = cs.onSurface,
-            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.18f))
+            contentColor = cs.onSurface
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (filteredLogs.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(24.dp),
+                            .padding(
+                                start = 24.dp,
+                                end = 24.dp,
+                                top = 24.dp,
+                                bottom = contentPadding.calculateBottomPadding() + 24.dp
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -288,7 +342,12 @@ fun LogsScreen(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 12.dp,
+                            bottom = contentPadding.calculateBottomPadding() + 12.dp
+                        )
                     ) {
                         items(
                             items = filteredLogs,
@@ -307,7 +366,10 @@ fun LogsScreen(
                     exit = fadeOut(),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(12.dp)
+                        .padding(
+                            end = 12.dp,
+                            bottom = contentPadding.calculateBottomPadding() + 12.dp
+                        )
                 ) {
                     Surface(
                         onClick = {
@@ -324,9 +386,9 @@ fun LogsScreen(
                         tonalElevation = 4.dp
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(Icons.Rounded.ArrowDownward, contentDescription = null, modifier = Modifier.size(16.dp))
                             Text(

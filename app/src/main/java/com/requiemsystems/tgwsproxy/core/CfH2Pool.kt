@@ -33,8 +33,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.EOFException
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Collections
@@ -43,8 +45,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.SocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+private class FastBufferSocketFactory(private val bufferSize: Int = 256 * 1024) : SocketFactory() {
+    private fun configure(sock: Socket): Socket {
+        RawWebSocket.configureSocket(sock, bufferSize, soTimeoutMs = -1)
+        return sock
+    }
+    override fun createSocket(): Socket = configure(Socket())
+    override fun createSocket(host: String?, port: Int): Socket = configure(Socket(host, port))
+    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+        configure(Socket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress?, port: Int): Socket = configure(Socket(host, port))
+    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+        configure(Socket(address, port, localAddress, localPort))
+}
 
 class MtProtoTransportError(val code: Int, source: String) : IOException("$code ($source)")
 
@@ -66,14 +83,21 @@ class CfH2Pool(
     companion object {
         const val MAX_PACKET = 4 * 1024 * 1024
         const val MAX_PLAIN_PADDING = 256
-        const val MAX_CHANNEL_REQUESTS = 8
-        const val MAX_CHANNEL_BYTES = 8 * 1024 * 1024
+        const val MAX_CHANNEL_REQUESTS = 12
+        const val MAX_CHANNEL_BYTES = 12 * 1024 * 1024
         const val MAX_LANE_REQUESTS = 64
-        const val MAX_LANE_BYTES = 32 * 1024 * 1024
+        const val MAX_LANE_BYTES = 48 * 1024 * 1024
         const val DOMAIN_COOLDOWN_MS = 30_000L
-        const val SETUP_TIMEOUT_MS = 4_000L
-        const val REQUEST_TIMEOUT_SEC = 65L
+        const val GLOBAL_SETUP_COOLDOWN_MS = 45_000L
+        const val SETUP_TIMEOUT_MS = 2_500L
+        const val WRITE_TIMEOUT_SEC = 18L
+        const val READ_TIMEOUT_SEC = 22L
+        const val REQUEST_TIMEOUT_SEC = 26L
         const val REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_SEC * 1_000L
+        const val UPLOAD_BODY_STALL_MS = 14_000L
+        const val UPLOAD_ACK_ROTATE_MS = 10_000L
+        const val MTPROTO_404_BURST_THRESHOLD = 4
+        const val MTPROTO_404_BURST_WINDOW_MS = 15_000L
         const val REPLAY_IDLE_MS = 1_000L
         const val REPLAY_REQUEST_MS = 3_000L
         const val REPLAY_CHECK_MS = 250L
@@ -82,7 +106,7 @@ class CfH2Pool(
         const val REPLAY_MAX_AGE_MS = 30_000L
         const val REPLAY_MAX_ATTEMPTS = 3
         const val MAX_CHANNEL_REPLAYS = 2
-        const val REPLAY_HISTORY_BYTES = 64 * 1024
+        const val REPLAY_HISTORY_BYTES = 128 * 1024
         const val REPLAY_HISTORY_PACKETS = 16
 
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
@@ -276,11 +300,14 @@ class CfH2Pool(
     private val hostLocks = ConcurrentHashMap<String, Mutex>()
     private val failedUntilMs = ConcurrentHashMap<String, Long>()
     private val setupRetryAfterMs = ConcurrentHashMap<Int, Long>()
+    @Volatile
+    private var globalSetupRetryAfterMs: Long = 0L
+    private val consecutiveSetupTimeouts = AtomicInteger(0)
     private val nextLaneId = AtomicInteger(0)
     private val nextChannelId = AtomicInteger(0)
     private val closed = AtomicBoolean(false)
 
-    private val sharedConnectionPool = ConnectionPool(16, 2, TimeUnit.MINUTES)
+    private val sharedConnectionPool = ConnectionPool(24, 2, TimeUnit.MINUTES)
     private val sharedDispatcher = Dispatcher().apply {
         maxRequests = 256
         maxRequestsPerHost = MAX_LANE_REQUESTS
@@ -299,15 +326,17 @@ class CfH2Pool(
             .apply {
                 if (mode.isSplitting) {
                     socketFactory(TlsSplitSocketFactory(mode = mode, bufferSize = 256 * 1024))
+                } else {
+                    socketFactory(FastBufferSocketFactory(bufferSize = 256 * 1024))
                 }
             }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(sharedConnectionPool)
             .dispatcher(sharedDispatcher)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS)
-            .writeTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS)
-            .callTimeout(REQUEST_TIMEOUT_SEC + 5, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(REQUEST_TIMEOUT_SEC + 2, TimeUnit.SECONDS)
             .pingInterval(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(false)
@@ -335,11 +364,15 @@ class CfH2Pool(
         activeClient = buildClient(resolved)
         failedUntilMs.clear()
         setupRetryAfterMs.clear()
+        globalSetupRetryAfterMs = 0L
+        consecutiveSetupTimeouts.set(0)
     }
 
     suspend fun evictIdleAndClearCooldowns() {
         failedUntilMs.clear()
         setupRetryAfterMs.clear()
+        globalSetupRetryAfterMs = 0L
+        consecutiveSetupTimeouts.set(0)
         withContext(Dispatchers.IO) {
             runCatching { sharedConnectionPool.evictAll() }
         }
@@ -401,14 +434,19 @@ class CfH2Pool(
     }
 
     suspend fun open(dc: Int, label: String): HttpChannel? {
-        if (closed.get()) return null
-        if (monoMs() < (setupRetryAfterMs[dc] ?: 0L)) return null
+        if (closed.get() || CfWebSocket.isCfTlsBlocked()) return null
+        val now = monoMs()
+        if (now < globalSetupRetryAfterMs || now < (setupRetryAfterMs[dc] ?: 0L)) return null
         return try {
             withTimeout(SETUP_TIMEOUT_MS) {
                 openInternal(dc, label)
             }
         } catch (_: TimeoutCancellationException) {
-            setupRetryAfterMs[dc] = monoMs() + DOMAIN_COOLDOWN_MS
+            val failAt = monoMs()
+            setupRetryAfterMs[dc] = failAt + DOMAIN_COOLDOWN_MS
+            if (consecutiveSetupTimeouts.incrementAndGet() >= 2) {
+                globalSetupRetryAfterMs = failAt + GLOBAL_SETUP_COOLDOWN_MS
+            }
             stats.h2Errors.incrementAndGet()
             ProxyLogger.warn(
                 "[$label] H2 DC$dc setup timed out; using WS for ${DOMAIN_COOLDOWN_MS / 1000}s",
@@ -420,7 +458,7 @@ class CfH2Pool(
     }
 
     private suspend fun openInternal(dc: Int, label: String): HttpChannel? {
-        if (closed.get()) return null
+        if (closed.get() || CfWebSocket.isCfTlsBlocked()) return null
         if (!ProxyConstants.DC_DEFAULT_IPS.containsKey(dc)) {
             return null
         }
@@ -431,10 +469,13 @@ class CfH2Pool(
             val lock = hostLocks.computeIfAbsent(host) { Mutex() }
 
             val channel = lock.withLock {
-                if (closed.get()) return@withLock null
+                val now = monoMs()
+                if (closed.get() || CfWebSocket.isCfTlsBlocked() ||
+                    now < globalSetupRetryAfterMs || now < (setupRetryAfterMs[dc] ?: 0L)
+                ) return@withLock null
                 var lane = lanes[host]
                 val cooldownUntil = maxOf(failedUntilMs[host] ?: 0L, lane?.failedUntilMs?.get() ?: 0L)
-                if (monoMs() < cooldownUntil) return@withLock null
+                if (now < cooldownUntil) return@withLock null
 
                 if (lane == null || lane.isClosed) {
                     val candidate = HttpLane(host, nextLaneId.incrementAndGet(), activeClient, stats)
@@ -454,6 +495,7 @@ class CfH2Pool(
                         candidate.close()
                         return@withLock null
                     }
+                    consecutiveSetupTimeouts.set(0)
                     lanes[host] = candidate
                     lane = candidate
                 }
@@ -479,10 +521,16 @@ class CfH2Pool(
     suspend fun onNetworkChanged() {
         failedUntilMs.clear()
         setupRetryAfterMs.clear()
+        globalSetupRetryAfterMs = 0L
+        consecutiveSetupTimeouts.set(0)
         val oldLanes = lanes.values.toList()
         lanes.clear()
-        oldLanes.forEach { it.close() }
+        oldLanes.forEach { lane ->
+            lane.channels.toList().forEach { ch -> ch.close() }
+            lane.close()
+        }
         withContext(Dispatchers.IO) {
+            runCatching { activeClient.dispatcher.cancelAll() }
             runCatching { sharedConnectionPool.evictAll() }
         }
     }
@@ -491,8 +539,12 @@ class CfH2Pool(
         if (!closed.compareAndSet(false, true)) return
         val activeLanes = lanes.values.toList()
         lanes.clear()
-        activeLanes.forEach { it.close() }
+        activeLanes.forEach { lane ->
+            lane.channels.toList().forEach { ch -> ch.close() }
+            lane.close()
+        }
         withContext(Dispatchers.IO) {
+            runCatching { activeClient.dispatcher.cancelAll() }
             runCatching { sharedConnectionPool.evictAll() }
         }
     }
@@ -504,8 +556,23 @@ class CfH2Pool(
         private val stats: ProxyStats
     ) {
         val failedUntilMs = AtomicLong(0L)
+        private val mtproto404Count = AtomicInteger(0)
+        private val mtproto404WindowStartMs = AtomicLong(0L)
         private val closed = AtomicBoolean(false)
         val isClosed: Boolean get() = closed.get()
+
+        internal fun recordMtProto404() {
+            val now = monoMs()
+            val start = mtproto404WindowStartMs.get()
+            if (start == 0L || (now - start) > MTPROTO_404_BURST_WINDOW_MS) {
+                mtproto404WindowStartMs.set(now)
+                mtproto404Count.set(1)
+            } else if (mtproto404Count.incrementAndGet() >= MTPROTO_404_BURST_THRESHOLD) {
+                failedUntilMs.set(now + DOMAIN_COOLDOWN_MS)
+                mtproto404Count.set(0)
+                mtproto404WindowStartMs.set(now)
+            }
+        }
 
         internal val channels: MutableSet<HttpChannel> =
             Collections.newSetFromMap(ConcurrentHashMap<HttpChannel, Boolean>())
@@ -592,16 +659,19 @@ class CfH2Pool(
                     if (resp.protocol != Protocol.HTTP_2) {
                         throw IOException("CF /api downgraded to ${resp.protocol}")
                     }
+                    val ct = resp.header("Content-Type").orEmpty().lowercase()
+                    if ("text/html" in ct) {
+                        throw IOException("CF /api returned HTML HTTP ${resp.code}")
+                    }
                     if (resp.code in intArrayOf(403, 404, 429, 444)) {
                         val ray = resp.header("cf-ray") ?: "-"
+                        if (resp.code == 404) {
+                            recordMtProto404()
+                        }
                         throw MtProtoTransportError(-resp.code, "HTTP ${resp.code} cf_ray=$ray")
                     }
                     if (resp.code != 200) {
                         throw IOException("CF /api HTTP ${resp.code}")
-                    }
-                    val ct = resp.header("Content-Type").orEmpty().lowercase()
-                    if ("text/html" in ct) {
-                        throw IOException("CF /api returned HTML instead of MTProto")
                     }
                     val bytes = resp.body?.bytes() ?: ByteArray(0)
                     if (bytes.size > MAX_PACKET) {
@@ -613,6 +683,9 @@ class CfH2Pool(
                     if (bytes.size == 4) {
                         val code = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
                         if (code < 0) {
+                            if (code == -404) {
+                                recordMtProto404()
+                            }
                             throw MtProtoTransportError(code, "HTTP 200 payload")
                         }
                     }
@@ -665,7 +738,7 @@ class CfH2Pool(
         private val sendMutex = Mutex()
         private val capacityChanged = Channel<Unit>(Channel.CONFLATED)
         private val recoveryWakeup = Channel<Unit>(Channel.CONFLATED)
-        private val replyQueue = Channel<Result<ByteArray>>(capacity = 32)
+        private val replyQueue = Channel<Result<ByteArray>>(capacity = 64)
         private val closed = AtomicBoolean(false)
 
         @Volatile
@@ -673,6 +746,7 @@ class CfH2Pool(
             private set
 
         private val pending = LinkedHashMap<Job, Int>()
+        private val startedSince = HashMap<Job, Long>()
         private val sentSince = HashMap<Job, Long>()
         private val receivingJobs = HashSet<Job>()
         private val replayPending = HashSet<Job>()
@@ -747,6 +821,22 @@ class CfH2Pool(
                 if (entry != null && (now - entry.sentAtMs) <= REPLAY_MAX_AGE_MS) {
                     return job to entry
                 }
+                // Large (> 128 KB) media upload chunks are not stored in replayHistory,
+                // yet if their POST stalls awaiting a server ACK we MUST rotate them out
+                // so they cannot permanently lock the channel's upload capacity.
+                if (entry == null && (now - sent) >= UPLOAD_ACK_ROTATE_MS) {
+                    return job to null
+                }
+            }
+            // Also evict any upload stream hung before requestBodyEnd (stalled TCP/H2 write)
+            val stalledWrite = startedSince.entries
+                .sortedBy { it.value }
+                .firstOrNull { (job, started) ->
+                    job.isActive && job !in receivingJobs && job !in sentSince &&
+                        (now - started) >= UPLOAD_BODY_STALL_MS
+                }
+            if (stalledWrite != null) {
+                return stalledWrite.key to null
             }
             return null
         }
@@ -879,6 +969,7 @@ class CfH2Pool(
 
             stateMutex.withLock {
                 pending[reqJob] = body.size
+                startedSince[reqJob] = now
                 pendingBytes += body.size
                 if (!replay && entry != null) {
                     entry.originals.add(reqJob)
@@ -971,6 +1062,7 @@ class CfH2Pool(
             val length = stateMutex.withLock {
                 val len = pending.remove(job) ?: return
                 pendingBytes = (pendingBytes - len).coerceAtLeast(0)
+                startedSince.remove(job)
                 sentSince.remove(job)
                 receivingJobs.remove(job)
                 replayPending.remove(job)

@@ -21,6 +21,7 @@ import com.requiemsystems.tgwsproxy.core.TlsSplitSocket
 import com.requiemsystems.tgwsproxy.core.hexToBytes
 import com.requiemsystems.tgwsproxy.core.randomBytes
 import com.requiemsystems.tgwsproxy.core.sha256
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -723,5 +724,222 @@ class ProxyCoreTest {
         assertTrue(decoded.contains("Android 15 (API 35)"))
         assertTrue(decoded.contains("v1.2.1 (Core v1.12.0)"))
         assertTrue(decoded.contains("Sample timeout error"))
+    }
+
+    @Test
+    fun testCfWebSocketTlsPortBlockLifecycle() {
+        CfWebSocket.resetTimeouts()
+        assertFalse(CfWebSocket.isCfTlsBlocked())
+        assertTrue(CfWebSocket.cfPrefersTls())
+
+        CfWebSocket.markTlsPortBlocked(60_000L)
+        assertTrue(CfWebSocket.isCfTlsBlocked())
+        assertFalse(CfWebSocket.cfPrefersTls())
+
+        // Port-level TLS block must survive idle wakeup clearTemporaryCooldowns()
+        CfWebSocket.clearTemporaryCooldowns()
+        assertTrue(CfWebSocket.isCfTlsBlocked())
+        assertFalse(CfWebSocket.cfPrefersTls())
+
+        // Cleared by explicit preferTlsNow()
+        CfWebSocket.preferTlsNow()
+        assertFalse(CfWebSocket.isCfTlsBlocked())
+        assertTrue(CfWebSocket.cfPrefersTls())
+
+        // Cleared by resetTimeouts()
+        CfWebSocket.markTlsPortBlocked(60_000L)
+        assertTrue(CfWebSocket.isCfTlsBlocked())
+        CfWebSocket.resetTimeouts()
+        assertFalse(CfWebSocket.isCfTlsBlocked())
+        assertTrue(CfWebSocket.cfPrefersTls())
+    }
+
+    @Test
+    fun testCfWebSocketRethrowsCancellation() = runBlocking {
+        CfWebSocket.resetTimeouts()
+        ProxyLogger.clear()
+        val candidates = (1..10).map { i -> "domain$i.invalid" to "kws2.domain$i.invalid" }
+        val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+            CfWebSocket.connectCfDomains(
+                candidates = candidates,
+                label = "cancel-test",
+                dcBadge = "DC2",
+                secure = false,
+                timeoutMs = 1_500L
+            )
+        }
+        job.cancel()
+        job.join()
+        assertTrue("Expected coroutine to be cancelled", job.isCancelled)
+        val cancelWarns = ProxyLogger.logs.value.filter {
+            it.message.contains("was cancelled", ignoreCase = true)
+        }
+        assertTrue("Expected no cancellation warning spam, got: $cancelWarns", cancelWarns.isEmpty())
+    }
+
+    @Test
+    fun testCfBalancerPreserveExistingOnStall() {
+        val balancer = CfBalancer().apply {
+            updateDomainsList(listOf("a.example", "b.example", "c.example"))
+        }
+        // Put DC2 on a.example (which is still in ranked list) and DC4 on c.example (not in ranked list)
+        balancer.updateDomainForDc(2, "a.example")
+        balancer.updateDomainForDc(4, "c.example")
+
+        balancer.applyRankedDomains(listOf("b.example", "a.example"), preserveExisting = true)
+        assertEquals("a.example", balancer.getDomainsForDc(2)[0])
+        assertEquals("b.example", balancer.getDomainsForDc(4)[0])
+
+        // Non-preserving update switches all DCs to top ranked domain
+        balancer.applyRankedDomains(listOf("b.example", "a.example"), preserveExisting = false)
+        assertEquals("b.example", balancer.getDomainsForDc(2)[0])
+        assertEquals("b.example", balancer.getDomainsForDc(4)[0])
+    }
+
+    @Test
+    fun testCfH2RecordMtProto404BurstCoolsDownLane() {
+        val stats = ProxyStats()
+        val lane = CfH2Pool.HttpLane("kws2.example.co.uk", 1, OkHttpClient(), stats)
+        assertEquals(0L, lane.failedUntilMs.get())
+
+        lane.recordMtProto404()
+        lane.recordMtProto404()
+        lane.recordMtProto404()
+        assertEquals("3 errors must not cool down lane yet", 0L, lane.failedUntilMs.get())
+
+        lane.recordMtProto404()
+        assertTrue("4th error in burst must cool down lane", lane.failedUntilMs.get() > 0L)
+    }
+
+    @Test
+    fun testProxyControlReceiverIntentResolution() {
+        assertEquals(ControlCommand.START, resolveControlCommand(ProxyService.ACTION_START))
+        assertEquals(ControlCommand.STOP, resolveControlCommand(ProxyService.ACTION_STOP))
+        assertEquals(ControlCommand.TOGGLE, resolveControlCommand(ProxyService.ACTION_TOGGLE))
+        assertEquals(ControlCommand.RESTART, resolveControlCommand(ProxyService.ACTION_RESTART))
+        assertNull(resolveControlCommand(null))
+        assertNull(resolveControlCommand("com.example.UNKNOWN"))
+
+        // Idempotency checks
+        assertEquals(ControlCommand.START, resolveEffectiveAction(ControlCommand.START, isRunning = false))
+        assertNull(resolveEffectiveAction(ControlCommand.START, isRunning = true))
+        assertNull(resolveEffectiveAction(ControlCommand.STOP, isRunning = false))
+        assertEquals(ControlCommand.STOP, resolveEffectiveAction(ControlCommand.STOP, isRunning = true))
+
+        // Toggle flips both directions
+        assertEquals(ControlCommand.START, resolveEffectiveAction(ControlCommand.TOGGLE, isRunning = false))
+        assertEquals(ControlCommand.STOP, resolveEffectiveAction(ControlCommand.TOGGLE, isRunning = true))
+
+        // Restart restarts when running and starts when stopped
+        assertEquals(ControlCommand.START, resolveEffectiveAction(ControlCommand.RESTART, isRunning = false))
+        assertEquals(ControlCommand.RESTART, resolveEffectiveAction(ControlCommand.RESTART, isRunning = true))
+    }
+
+    @Test
+    fun testGroupMarkdownSections() {
+        val sample = """
+            Intro line
+            ## Speed
+            - Faster start
+            ## UI
+            - Cleaner layout
+            ---
+            Footer note
+        """.trimIndent()
+        val blocks = com.requiemsystems.tgwsproxy.ui.components.parseMarkdownBlocks(sample)
+        val sections = com.requiemsystems.tgwsproxy.ui.components.groupMarkdownSections(blocks)
+        assertEquals(4, sections.size)
+        assertNull(sections[0].heading)
+        assertEquals("Speed", sections[1].heading?.text)
+        assertEquals(1, sections[1].body.size)
+        assertEquals("UI", sections[2].heading?.text)
+        assertEquals(1, sections[2].body.size)
+        assertNull(sections[3].heading)
+        assertEquals(1, sections[3].body.size)
+    }
+
+    @Test
+    fun testRawWebSocketTrySendPingDoesNotDeadlock() = runBlocking {
+        val loopback = java.net.InetAddress.getLoopbackAddress()
+        java.net.ServerSocket(0, 1, loopback).use { srv ->
+            val clientSock = java.net.Socket(loopback, srv.localPort)
+            val peerSock = srv.accept()
+            try {
+                val ws = RawWebSocket.wrapConnectedSocketForTest(clientSock)
+                assertEquals(0L, ws.writeInFlightSinceMs)
+                val sent = withTimeout(2_000L) { ws.trySendPing() }
+                assertTrue("Expected trySendPing to succeed on idle socket", sent)
+                assertEquals(0L, ws.writeInFlightSinceMs)
+
+                peerSock.soTimeout = 2_000
+                val frame = RawWebSocket.readFrame(peerSock.getInputStream())
+                assertEquals(RawWebSocket.OP_PING, frame.opcode)
+                assertArrayEquals(byteArrayOf(0x54, 0x47), frame.payload)
+
+                ws.closeNow()
+                assertFalse("Closed socket must return false without throwing", ws.trySendPing())
+            } finally {
+                runCatching { peerSock.close() }
+                runCatching { clientSock.close() }
+            }
+        }
+    }
+
+    @Test
+    fun testCfH2ExpandedLimitsAndReplayHistory() {
+        assertTrue(CfH2Pool.MAX_CHANNEL_REQUESTS >= 12)
+        assertTrue(CfH2Pool.MAX_CHANNEL_BYTES >= 12 * 1024 * 1024)
+        assertTrue(CfH2Pool.REPLAY_HISTORY_BYTES >= 128 * 1024)
+        assertTrue(CfH2Pool.UPLOAD_BODY_STALL_MS < CfH2Pool.REQUEST_TIMEOUT_MS)
+        assertTrue(CfH2Pool.UPLOAD_ACK_ROTATE_MS < CfH2Pool.REQUEST_TIMEOUT_MS)
+    }
+
+    @Test
+    fun testRawWebSocketPoolHealthDetectsUnreadServerClose() = runBlocking {
+        val loopback = java.net.InetAddress.getLoopbackAddress()
+        java.net.ServerSocket(0, 1, loopback).use { srv ->
+            val clientSock = java.net.Socket(loopback, srv.localPort)
+            val peerSock = srv.accept()
+            try {
+                val ws = RawWebSocket.wrapConnectedSocketForTest(clientSock)
+                assertTrue("Fresh idle socket must be healthy", ws.isHealthyForPool())
+
+                // Server sends unsolicited OP_CLOSE while socket sits idle in pool
+                peerSock.getOutputStream().write(
+                    RawWebSocket.buildFrame(RawWebSocket.OP_CLOSE, byteArrayOf(0x03, 0xE8.toByte()), mask = false)
+                )
+                peerSock.getOutputStream().flush()
+                delay(50L)
+
+                assertFalse(
+                    "Pooled socket with unread OP_CLOSE waiting in buffer must be rejected",
+                    ws.isHealthyForPool()
+                )
+                ws.closeNow()
+            } finally {
+                runCatching { peerSock.close() }
+                runCatching { clientSock.close() }
+            }
+        }
+    }
+
+    @Test
+    fun testWsPoolQuarantinesOnRepeatedStalls() = runBlocking {
+        CfWebSocket.resetTimeouts()
+        val cfg = ProxyConfig(host = "127.0.0.1", port = 1443, secret = "0123456789abcdef0123456789abcdef")
+        val poolScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val pool = com.requiemsystems.tgwsproxy.core.WsPool(poolScope, cfg, ProxyStats())
+        try {
+            assertFalse(pool.isQuarantined())
+            pool.reportSessionStall("zombie-no-reply")
+            assertFalse("Single stall should not quarantine immediately", pool.isQuarantined())
+            pool.reportSessionStall("upload-write-stall")
+            assertTrue("2nd stall in 30s window must quarantine WS Pool", pool.isQuarantined())
+            assertNull("Quarantined WS Pool must return null immediately", pool.get(2, isMedia = false))
+            pool.close()
+            assertFalse("Close / network reset must clear quarantine", pool.isQuarantined())
+        } finally {
+            poolScope.cancel()
+        }
     }
 }

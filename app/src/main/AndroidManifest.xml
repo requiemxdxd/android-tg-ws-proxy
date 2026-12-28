@@ -90,6 +90,18 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".ProxyControlReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="com.requiemsystems.tgwsproxy.START" />
+                <action android:name="com.requiemsystems.tgwsproxy.STOP" />
+                <action android:name="com.requiemsystems.tgwsproxy.TOGGLE" />
+                <action android:name="com.requiemsystems.tgwsproxy.RESTART" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +46,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +78,7 @@ import com.requiemsystems.tgwsproxy.core.TlsSplitMode
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveCard
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSectionHeader
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveSegmentedRow
+import com.requiemsystems.tgwsproxy.ui.components.ExpressiveShapeSpring
 import com.requiemsystems.tgwsproxy.ui.components.ExpressiveToggleRow
 import com.requiemsystems.tgwsproxy.ui.components.hairlineColor
 import com.requiemsystems.tgwsproxy.ui.theme.PalettePreviewColors
@@ -83,7 +88,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     settingsStore: SettingsStore,
-    bottomContentPadding: PaddingValues
+    contentPadding: PaddingValues
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -252,13 +257,26 @@ fun SettingsScreen(
     }
 
     val cs = MaterialTheme.colorScheme
+    val tonalFieldColors = TextFieldDefaults.colors(
+        focusedContainerColor = cs.surfaceContainerHigh,
+        unfocusedContainerColor = cs.surfaceContainerHigh,
+        disabledContainerColor = cs.surfaceContainerHigh.copy(alpha = 0.5f),
+        focusedIndicatorColor = Color.Transparent,
+        unfocusedIndicatorColor = Color.Transparent,
+        disabledIndicatorColor = Color.Transparent,
+        errorIndicatorColor = Color.Transparent
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .imePadding()
             .padding(horizontal = 16.dp)
-            .padding(top = 12.dp, bottom = bottomContentPadding.calculateBottomPadding() + 8.dp),
+            .padding(
+                top = contentPadding.calculateTopPadding() + 12.dp,
+                bottom = contentPadding.calculateBottomPadding() + 12.dp
+            ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Box(
@@ -274,8 +292,8 @@ fun SettingsScreen(
             )
         }
 
-        // ─── Card 1: Network and startup (accented primary panel) ───
-        ExpressiveCard(accented = true) {
+        // ─── Card 1: Network and startup (calm tonal container) ───
+        ExpressiveCard {
             ExpressiveSectionHeader(
                 title = stringResource(R.string.settings_group_network),
                 icon = Icons.Rounded.Router
@@ -285,7 +303,7 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                OutlinedTextField(
+                TextField(
                     value = bindIp,
                     onValueChange = { bindIp = it },
                     label = { Text(stringResource(R.string.bind_ip_label)) },
@@ -294,10 +312,11 @@ fun SettingsScreen(
                         fontFamily = FontFamily.Monospace,
                         fontFeatureSettings = "tnum"
                     ),
-                    shape = RoundedCornerShape(12.dp),
+                    colors = tonalFieldColors,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1.4f)
                 )
-                OutlinedTextField(
+                TextField(
                     value = port,
                     onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) port = it },
                     label = { Text(stringResource(R.string.port_label)) },
@@ -307,12 +326,13 @@ fun SettingsScreen(
                         fontFeatureSettings = "tnum"
                     ),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(12.dp),
+                    colors = tonalFieldColors,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(0.9f)
                 )
             }
 
-            OutlinedTextField(
+            TextField(
                 value = secret,
                 onValueChange = { if (it.length <= 32) secret = it },
                 label = { Text(stringResource(R.string.secret_key_label)) },
@@ -328,11 +348,12 @@ fun SettingsScreen(
                         )
                     }
                 },
-                shape = RoundedCornerShape(12.dp),
+                colors = tonalFieldColors,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            HorizontalDivider(color = cs.primary.copy(alpha = 0.14f))
+            HorizontalDivider(color = hairlineColor())
 
             ExpressiveToggleRow(
                 title = stringResource(R.string.autostart_title),
@@ -370,10 +391,10 @@ fun SettingsScreen(
             AnimatedVisibility(visible = !isDcAuto) {
                 FilledTonalButton(
                     onClick = { showDcSheet = true },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .height(48.dp)
                 ) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -456,23 +477,25 @@ fun SettingsScreen(
             )
 
             AnimatedVisibility(visible = cfEnabled && customCfEnabled) {
-                OutlinedTextField(
+                TextField(
                     value = customCf,
                     onValueChange = { customCf = it },
                     placeholder = { Text(stringResource(R.string.custom_cf_domain_hint)) },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    colors = tonalFieldColors,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
 
-            OutlinedTextField(
+            TextField(
                 value = cfWorker,
                 onValueChange = { cfWorker = it },
                 label = { Text(stringResource(R.string.cf_worker_domains_label)) },
                 placeholder = { Text(stringResource(R.string.cf_worker_domains_hint)) },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp),
+                colors = tonalFieldColors,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -483,13 +506,14 @@ fun SettingsScreen(
                 title = stringResource(R.string.settings_group_masking),
                 icon = Icons.Rounded.Security
             )
-            OutlinedTextField(
+            TextField(
                 value = fakeTls,
                 onValueChange = { fakeTls = it },
                 label = { Text(stringResource(R.string.fake_tls_domain_label)) },
                 placeholder = { Text(stringResource(R.string.fake_tls_domain_hint)) },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp),
+                colors = tonalFieldColors,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -512,7 +536,7 @@ fun SettingsScreen(
         }
 
         // ─── Card 4: Appearance (Material You + Palettes) ───
-        ExpressiveCard(accented = true) {
+        ExpressiveCard {
             ExpressiveSectionHeader(
                 title = stringResource(R.string.settings_group_appearance),
                 icon = Icons.Rounded.Palette
@@ -565,27 +589,33 @@ fun SettingsScreen(
                             ) {
                                 rowPalettes.forEach { (id, label, swatch) ->
                                     val selected = saved.themePalette == id
+                                    val tileCorner by animateDpAsState(
+                                        targetValue = if (selected) 16.dp else 12.dp,
+                                        animationSpec = ExpressiveShapeSpring,
+                                        label = "pal_tile_$id"
+                                    )
+                                    val swatchCorner by animateDpAsState(
+                                        targetValue = if (selected) 7.dp else 12.dp,
+                                        animationSpec = ExpressiveShapeSpring,
+                                        label = "pal_swatch_$id"
+                                    )
                                     Surface(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .clip(RoundedCornerShape(12.dp))
+                                            .clip(RoundedCornerShape(tileCorner))
                                             .clickable { scope.launch { settingsStore.saveThemePalette(id) } },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (selected) cs.primaryContainer else cs.surfaceContainerHigh,
-                                        border = BorderStroke(
-                                            width = if (selected) 1.5.dp else 1.dp,
-                                            color = if (selected) cs.primary else hairlineColor()
-                                        )
+                                        shape = RoundedCornerShape(tileCorner),
+                                        color = if (selected) cs.primaryContainer else cs.surfaceContainerHigh
                                     ) {
                                         Column(
-                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+                                            modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Box(
                                                 modifier = Modifier
                                                     .size(24.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(RoundedCornerShape(swatchCorner))
                                                     .background(swatch),
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -680,14 +710,21 @@ private fun DcIpField(
     value: String,
     onValueChange: (String) -> Unit
 ) {
-    OutlinedTextField(
+    val cs = MaterialTheme.colorScheme
+    TextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label) },
         placeholder = { Text("149.154.167.220") },
         singleLine = true,
         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-        shape = RoundedCornerShape(12.dp),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = cs.surfaceContainerHigh,
+            unfocusedContainerColor = cs.surfaceContainerHigh,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent
+        ),
+        shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     )
 }

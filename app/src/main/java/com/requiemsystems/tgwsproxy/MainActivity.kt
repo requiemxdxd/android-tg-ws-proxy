@@ -9,11 +9,28 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
@@ -21,8 +38,12 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,7 +54,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -190,7 +214,6 @@ private fun TgWsProxyApp(
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { destinations.size })
     val selectedPage by remember { derivedStateOf { pagerState.currentPage } }
-    val pageBottomPadding = remember { PaddingValues(bottom = 8.dp) }
     val requestBatteryExemption = remember(context) {
         {
             suppressNextStartCheck = true
@@ -198,50 +221,144 @@ private fun TgWsProxyApp(
         }
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
-        contentColor = MaterialTheme.colorScheme.onBackground,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        bottomBar = {
-            ExpressiveFloatingNavBar(
-                destinations = destinations,
-                selectedIndex = selectedPage,
-                onSelect = { target ->
-                    scope.launch { pagerState.animateScrollToPage(target) }
-                }
-            )
+    val barInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()
+    val safeTop = barInsets.calculateTopPadding()
+    val safeBottom = barInsets.calculateBottomPadding()
+    val cs = MaterialTheme.colorScheme
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavRail = maxWidth >= 600.dp
+        val floatingBarSpace = if (useNavRail) safeBottom else safeBottom + 88.dp
+        val pageContentPadding = remember(safeTop, floatingBarSpace) {
+            PaddingValues(top = safeTop, bottom = floatingBarSpace)
         }
-    ) { innerPadding ->
-        HorizontalPager(
-            state = pagerState,
-            beyondViewportPageCount = 1,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) { page ->
-            when (page) {
-                0 -> ProxyScreen(
-                    settingsStore = settingsStore,
-                    isIgnoringBattery = isIgnoringBattery,
-                    onRequestBatteryExemption = requestBatteryExemption,
-                    bottomContentPadding = pageBottomPadding
-                )
-                1 -> SettingsScreen(
-                    settingsStore = settingsStore,
-                    bottomContentPadding = pageBottomPadding
-                )
-                2 -> LogsScreen(
-                    settingsStore = settingsStore,
-                    bottomContentPadding = pageBottomPadding
-                )
-                3 -> AboutScreen(
-                    settingsStore = settingsStore,
-                    isCheckingUpdate = isCheckingUpdate,
-                    availableUpdate = availableUpdate,
-                    onCheckForUpdates = { runUpdateCheck(true) },
-                    bottomContentPadding = pageBottomPadding
-                )
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = cs.background,
+            contentColor = cs.onBackground,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { _ ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Full-bleed edge-to-edge content scrolling freely behind status bar & floating nav bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                ) {
+                    if (useNavRail) {
+                        NavigationRail(
+                            containerColor = cs.surfaceContainerLow,
+                            contentColor = cs.onSurface,
+                            modifier = Modifier.padding(top = safeTop, bottom = safeBottom)
+                        ) {
+                            Spacer(modifier = Modifier.weight(1f))
+                            destinations.forEachIndexed { idx, dest ->
+                                NavigationRailItem(
+                                    selected = selectedPage == idx,
+                                    onClick = {
+                                        scope.launch {
+                                            pagerState.animateScrollToPage(
+                                                page = idx,
+                                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
+                                            )
+                                        }
+                                    },
+                                    icon = { Icon(dest.icon, contentDescription = null) },
+                                    label = { Text(dest.label) }
+                                )
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        HorizontalPager(
+                            state = pagerState,
+                            beyondViewportPageCount = 3,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(if (useNavRail) Modifier.widthIn(max = 680.dp) else Modifier)
+                        ) { page ->
+                            when (page) {
+                                0 -> ProxyScreen(
+                                    settingsStore = settingsStore,
+                                    isIgnoringBattery = isIgnoringBattery,
+                                    onRequestBatteryExemption = requestBatteryExemption,
+                                    contentPadding = pageContentPadding
+                                )
+                                1 -> SettingsScreen(
+                                    settingsStore = settingsStore,
+                                    contentPadding = pageContentPadding
+                                )
+                                2 -> LogsScreen(
+                                    settingsStore = settingsStore,
+                                    contentPadding = pageContentPadding
+                                )
+                                3 -> AboutScreen(
+                                    settingsStore = settingsStore,
+                                    isCheckingUpdate = isCheckingUpdate,
+                                    availableUpdate = availableUpdate,
+                                    onCheckForUpdates = { runUpdateCheck(true) },
+                                    contentPadding = pageContentPadding
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Soft feathered scrim beneath status bar (no hard horizontal clipping line)
+                if (safeTop > 0.dp) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(safeTop + 16.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to cs.background.copy(alpha = 0.90f),
+                                    0.6f to cs.background.copy(alpha = 0.55f),
+                                    1f to Color.Transparent
+                                )
+                            )
+                    )
+                }
+
+                // Fully floating bottom pill overlaid over scrolling content (no reserved opaque strip)
+                if (!useNavRail) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(safeBottom + 64.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    1f to cs.background.copy(alpha = 0.72f)
+                                )
+                            )
+                    )
+                    ExpressiveFloatingNavBar(
+                        destinations = destinations,
+                        selectedIndex = selectedPage,
+                        pagerPosition = {
+                            pagerState.currentPage + pagerState.currentPageOffsetFraction
+                        },
+                        onSelect = { target ->
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = target,
+                                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
+                                )
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                }
             }
         }
     }

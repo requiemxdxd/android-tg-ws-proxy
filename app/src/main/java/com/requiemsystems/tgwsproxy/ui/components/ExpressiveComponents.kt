@@ -2,12 +2,19 @@ package com.requiemsystems.tgwsproxy.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +60,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -62,25 +74,38 @@ import androidx.compose.ui.unit.dp
 import com.requiemsystems.tgwsproxy.ui.theme.SemanticColors
 
 /**
- * Single crisp easing curve across the whole app (no bouncy overshoot).
+ * Material 3 Expressive motion tokens:
+ * - Spatial springs drive shape morphs, scales, and movement (tactile, lively settle)
+ * - Effects springs drive color/alpha transitions (critically damped, zero overshoot)
  */
 val ExpressiveEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+val ExpressiveSpatialSpring = spring<Float>(
+    dampingRatio = 0.68f,
+    stiffness = 420f
+)
+val ExpressiveShapeSpring = spring<Dp>(
+    dampingRatio = 0.66f,
+    stiffness = 380f
+)
+val ExpressiveEffectsSpring = spring<Color>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMediumLow
+)
 
 // Cached shapes to avoid per-recomposition allocations
 private val CardOuterShape = RoundedCornerShape(24.dp)
-private val ControlOuterShape = RoundedCornerShape(16.dp)
-private val ControlInnerShape = RoundedCornerShape(12.dp)
-private val HeaderBadgeShape = RoundedCornerShape(12.dp)
-private val NavBarOuterShape = RoundedCornerShape(28.dp)
-private val NavBarInnerShape = RoundedCornerShape(24.dp)
-private val TagShape = RoundedCornerShape(10.dp)
+private val ControlOuterShape = RoundedCornerShape(24.dp)
+private val ControlInnerShape = RoundedCornerShape(14.dp)
+private val NavBarOuterShape = RoundedCornerShape(34.dp)
+private val NavBarInnerShape = RoundedCornerShape(26.dp)
+private val TagShape = CircleShape
 
 @Composable
 fun isThemeDark(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
 @Composable
 fun hairlineColor(): Color {
-    val alpha = if (isThemeDark()) 0.65f else 0.85f
+    val alpha = if (isThemeDark()) 0.26f else 0.40f
     return MaterialTheme.colorScheme.outlineVariant.copy(alpha = alpha)
 }
 
@@ -94,9 +119,8 @@ fun semanticWarning(): Color = if (isThemeDark()) SemanticColors.warningDark els
 fun semanticNegative(): Color = if (isThemeDark()) SemanticColors.negativeDark else SemanticColors.negativeLight
 
 /**
- * Material 3 Expressive surface container card with optional Material You accent tinting.
- * - Uses system Material You tonal surfaces (`surfaceContainer` / `primaryContainer` blend)
- * - Crisp tonal border derived from `outlineVariant` / `primary`
+ * Material 3 Expressive surface container card using pure tonal elevation (no wireframe borders
+ * unless explicitly requested via [borderColor]).
  */
 @Composable
 fun ExpressiveCard(
@@ -105,6 +129,7 @@ fun ExpressiveCard(
     containerColor: Color = Color.Unspecified,
     contentColor: Color = Color.Unspecified,
     borderColor: Color = Color.Unspecified,
+    shape: RoundedCornerShape = CardOuterShape,
     contentPadding: PaddingValues = PaddingValues(20.dp),
     verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(12.dp),
     content: @Composable ColumnScope.() -> Unit
@@ -112,23 +137,18 @@ fun ExpressiveCard(
     val cs = MaterialTheme.colorScheme
     val resolvedContainer = when {
         containerColor != Color.Unspecified -> containerColor
-        accented -> lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.24f)
+        accented -> lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.34f)
         else -> cs.surfaceContainer
     }
     val resolvedContent = if (contentColor != Color.Unspecified) contentColor else cs.onSurface
-    val resolvedBorder = when {
-        borderColor != Color.Unspecified -> borderColor
-        accented -> cs.primary.copy(alpha = if (isThemeDark()) 0.30f else 0.38f)
-        else -> cs.outlineVariant.copy(alpha = if (isThemeDark()) 0.65f else 0.85f)
-    }
+    val resolvedBorder = if (borderColor != Color.Unspecified) BorderStroke(1.dp, borderColor) else null
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = CardOuterShape,
+        shape = shape,
         color = resolvedContainer,
         contentColor = resolvedContent,
-        border = BorderStroke(1.dp, resolvedBorder),
-        tonalElevation = if (accented) 3.dp else 1.dp
+        border = resolvedBorder
     ) {
         Column(
             modifier = Modifier
@@ -141,7 +161,7 @@ fun ExpressiveCard(
 }
 
 /**
- * Material You accented section header: 34dp `primaryContainer` squircle icon badge + bold title.
+ * Clean Material 3 section header: tinted 20dp icon + bold title (avoids nested box clutter).
  */
 @Composable
 fun ExpressiveSectionHeader(
@@ -155,22 +175,12 @@ fun ExpressiveSectionHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Surface(
-            shape = HeaderBadgeShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-        ) {
-            Box(
-                modifier = Modifier.size(34.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp)
+        )
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
@@ -183,7 +193,7 @@ fun ExpressiveSectionHeader(
 }
 
 /**
- * Uniform touch row (48dp min height) on 4dp grid without corner-clipping text.
+ * Accessible M3 toggle row (48dp+ touch target, single Switch semantic node for TalkBack).
  */
 @Composable
 fun ExpressiveToggleRow(
@@ -200,11 +210,16 @@ fun ExpressiveToggleRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
             .clip(ControlInnerShape)
-            .clickable(enabled = enabled) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(!checked)
-            }
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onCheckedChange(next)
+                }
+            )
+            .padding(horizontal = 0.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -236,10 +251,7 @@ fun ExpressiveToggleRow(
         Switch(
             checked = checked,
             enabled = enabled,
-            onCheckedChange = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(it)
-            },
+            onCheckedChange = null,
             thumbContent = if (checked) {
                 {
                     Icon(
@@ -256,8 +268,7 @@ fun ExpressiveToggleRow(
 }
 
 /**
- * Nested-radius Material 3 Expressive segmented control:
- * Outer 16dp container with 4dp padding -> exact 12dp inner Material You `primaryContainer` pill.
+ * Borderless tonal M3 segmented control (48dp touch height, RadioButton semantics).
  */
 @Composable
 fun <T> ExpressiveSegmentedRow(
@@ -265,17 +276,17 @@ fun <T> ExpressiveSegmentedRow(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
-    height: Dp = 44.dp,
+    height: Dp = 48.dp,
     enabled: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = height)
             .height(height),
         shape = ControlOuterShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (enabled) 1f else 0.5f),
-        border = BorderStroke(1.dp, hairlineColor())
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (enabled) 1f else 0.5f)
     ) {
         Row(
             modifier = Modifier
@@ -291,7 +302,7 @@ fun <T> ExpressiveSegmentedRow(
                     } else {
                         Color.Transparent
                     },
-                    animationSpec = tween(180, easing = ExpressiveEase),
+                    animationSpec = ExpressiveEffectsSpring,
                     label = "seg_bg"
                 )
                 val fg by animateColorAsState(
@@ -300,33 +311,40 @@ fun <T> ExpressiveSegmentedRow(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.45f)
                     },
-                    animationSpec = tween(180, easing = ExpressiveEase),
+                    animationSpec = ExpressiveEffectsSpring,
                     label = "seg_fg"
                 )
+                val segCorner by animateDpAsState(
+                    targetValue = if (isSelected) 12.dp else 24.dp,
+                    animationSpec = ExpressiveShapeSpring,
+                    label = "seg_corner"
+                )
+                val segShape = remember(segCorner) { RoundedCornerShape(segCorner) }
                 Surface(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight(),
-                    shape = ControlInnerShape,
+                        .fillMaxHeight()
+                        .clip(segShape)
+                        .selectable(
+                            selected = isSelected,
+                            enabled = enabled,
+                            role = Role.RadioButton,
+                            onClick = {
+                                if (!isSelected) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(value)
+                                }
+                            }
+                        ),
+                    shape = segShape,
                     color = bg,
-                    contentColor = fg,
-                    border = if (isSelected) {
-                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 0.25f else 0.12f))
-                    } else {
-                        null
-                    },
-                    onClick = {
-                        if (enabled && !isSelected) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelect(value)
-                        }
-                    }
+                    contentColor = fg
                 ) {
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                         Text(
                             text = label,
                             style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -339,15 +357,19 @@ fun <T> ExpressiveSegmentedRow(
 
 /**
  * Tactile Material 3 Expressive Power Toggle:
- * - Morphs cleanly between a 20dp squircle (stopped) and a 36dp circle (running)
- * - Uses GPU-only graphicsLayer scale (zero layout invalidation on press)
- * - Full Material You accent presence in both idle and active states
+ * - Inactive / stopped = full circle (40dp radius on 80dp tile)
+ * - Connecting = mid-morph squircle (28dp) with subtle breathing scale
+ * - Active / running = rounded square (22dp radius on 80dp tile)
+ * - Pressed = tighter squircle (16dp) + spring scale (GPU-only graphicsLayer)
+ * - Full Switch accessibility semantics with explicit action & state descriptions
  */
 @Composable
 fun ExpressivePowerTile(
     isRunning: Boolean,
     isConnecting: Boolean,
     onClick: () -> Unit,
+    contentDescriptionText: String,
+    stateDescriptionText: String,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -355,47 +377,71 @@ fun ExpressivePowerTile(
     val pressed by interactionSource.collectIsPressedAsState()
     val cs = MaterialTheme.colorScheme
 
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.95f else 1f,
-        animationSpec = tween(140, easing = ExpressiveEase),
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.91f else 1f,
+        animationSpec = ExpressiveSpatialSpring,
         label = "power_press"
     )
+    val pulseScale = if (isConnecting && !isRunning) {
+        val transition = rememberInfiniteTransition(label = "power_connecting")
+        val value by transition.animateFloat(
+            initialValue = 0.96f,
+            targetValue = 1.03f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(720, easing = ExpressiveEase),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "power_pulse"
+        )
+        value
+    } else {
+        1f
+    }
     val corner by animateDpAsState(
-        targetValue = if (isRunning) 36.dp else 20.dp,
-        animationSpec = tween(260, easing = ExpressiveEase),
+        targetValue = when {
+            pressed -> 16.dp
+            isRunning -> 22.dp
+            isConnecting -> 28.dp
+            else -> 40.dp
+        },
+        animationSpec = ExpressiveShapeSpring,
         label = "power_morph"
     )
     val containerColor by animateColorAsState(
         targetValue = when {
             isRunning -> cs.primary
-            isConnecting -> cs.primaryContainer
-            else -> lerp(cs.surfaceContainerHighest, cs.primaryContainer, 0.35f)
+            isConnecting -> cs.secondaryContainer
+            else -> cs.surfaceContainerHighest
         },
-        animationSpec = tween(220, easing = ExpressiveEase),
+        animationSpec = ExpressiveEffectsSpring,
         label = "power_bg"
     )
     val contentColor by animateColorAsState(
         targetValue = when {
             isRunning -> cs.onPrimary
-            isConnecting -> cs.onPrimaryContainer
-            else -> cs.primary
+            isConnecting -> cs.onSecondaryContainer
+            else -> cs.onSurface
         },
-        animationSpec = tween(220, easing = ExpressiveEase),
+        animationSpec = ExpressiveEffectsSpring,
         label = "power_fg"
     )
 
     Surface(
         modifier = modifier
-            .size(72.dp)
+            .size(80.dp)
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val s = pressScale * pulseScale
+                scaleX = s
+                scaleY = s
+            }
+            .semantics {
+                role = Role.Switch
+                contentDescription = contentDescriptionText
+                stateDescription = stateDescriptionText
             },
         shape = RoundedCornerShape(corner),
         color = containerColor,
         contentColor = contentColor,
-        border = if (!isRunning) BorderStroke(1.dp, cs.primary.copy(alpha = 0.32f)) else null,
-        tonalElevation = if (isRunning) 4.dp else 2.dp,
         interactionSource = interactionSource,
         onClick = {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -406,7 +452,62 @@ fun ExpressivePowerTile(
             Icon(
                 imageVector = Icons.Rounded.PowerSettingsNew,
                 contentDescription = null,
-                modifier = Modifier.size(30.dp)
+                modifier = Modifier.size(32.dp)
+            )
+        }
+    }
+}
+
+/**
+ * M3 Expressive icon button tile: circular when resting, morphs to a rounded square when
+ * active or pressed via spatial spring.
+ */
+@Composable
+fun ExpressiveIconTileButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    active: Boolean = false,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    contentColor: Color = MaterialTheme.colorScheme.primary,
+    size: Dp = 52.dp,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val corner by animateDpAsState(
+        targetValue = if (active || pressed) 14.dp else size / 2f,
+        animationSpec = ExpressiveShapeSpring,
+        label = "icon_tile_corner"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = ExpressiveSpatialSpring,
+        label = "icon_tile_scale"
+    )
+
+    Surface(
+        onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        },
+        interactionSource = interactionSource,
+        shape = RoundedCornerShape(corner),
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(20.dp)
             )
         }
     }
@@ -434,6 +535,22 @@ fun TunnelHopSignature(
         else -> endpoint
     }
 
+    val dotAlpha = if (isConnecting && !isRunning) {
+        val transition = rememberInfiniteTransition(label = "hop_dot_pulse")
+        val value by transition.animateFloat(
+            initialValue = 0.4f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(640, easing = ExpressiveEase),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "hop_dot_alpha"
+        )
+        value
+    } else {
+        1f
+    }
+
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -442,6 +559,7 @@ fun TunnelHopSignature(
         Box(
             modifier = Modifier
                 .size(8.dp)
+                .graphicsLayer { alpha = dotAlpha }
                 .clip(CircleShape)
                 .background(dotColor)
         )
@@ -469,21 +587,19 @@ fun MonoTag(
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
-    val bg = if (accented) cs.primaryContainer else cs.surfaceContainerHigh
-    val fg = if (accented) cs.onPrimaryContainer else cs.onSurfaceVariant
-    val border = if (accented) cs.primary.copy(alpha = 0.25f) else hairlineColor()
+    val bg = if (accented) cs.surfaceContainerHigh else cs.surfaceContainerHigh
+    val fg = if (accented) cs.primary else cs.onSurfaceVariant
 
     Surface(
-        modifier = modifier.defaultMinSize(minHeight = 26.dp),
+        modifier = modifier.defaultMinSize(minHeight = 28.dp),
         shape = TagShape,
         color = bg,
-        contentColor = fg,
-        border = BorderStroke(1.dp, border)
+        contentColor = fg
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (dotColor != null) {
                 Box(
@@ -499,6 +615,7 @@ fun MonoTag(
                     fontFamily = FontFamily.Monospace,
                     fontFeatureSettings = "tnum"
                 ),
+                fontWeight = if (accented) FontWeight.SemiBold else FontWeight.Medium,
                 color = fg,
                 maxLines = 1
             )
@@ -507,7 +624,7 @@ fun MonoTag(
 }
 
 /**
- * Accented route badge pill for LiveTelemetryCard and LogsScreen using Material You palette roles.
+ * Borderless tonal route badge pill for LiveTelemetryCard and LogsScreen using Material You roles.
  */
 @Composable
 fun RouteBadgePill(
@@ -542,13 +659,12 @@ fun RouteBadgePill(
         modifier = modifier.defaultMinSize(minHeight = 28.dp),
         shape = CircleShape,
         color = bg,
-        contentColor = fg,
-        border = BorderStroke(1.dp, fg.copy(alpha = 0.16f))
+        contentColor = fg
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -577,21 +693,24 @@ data class ExpressiveNavDestination(
 )
 
 /**
- * Material 3 Expressive floating pill bottom navigation bar:
- * - Accented Material You surface with GPU-only `graphicsLayer` pill slide (zero relayout per frame)
+ * Material 3 Expressive borderless floating pill bottom navigation bar:
+ * - When [pagerPosition] is provided, the active indicator tracks the user's finger 1:1
+ *   inside `graphicsLayer` with zero recompositions during swipe.
+ * - Tonal surface with crisp spring icon feedback & Tab accessibility semantics.
  */
 @Composable
 fun ExpressiveFloatingNavBar(
     destinations: List<ExpressiveNavDestination>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pagerPosition: (() -> Float)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val cs = MaterialTheme.colorScheme
-    val animatedIndex by animateFloatAsState(
+    val fallbackIndex by animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
-        animationSpec = tween(220, easing = ExpressiveEase),
+        animationSpec = ExpressiveSpatialSpring,
         label = "nav_pill_offset"
     )
 
@@ -606,10 +725,10 @@ fun ExpressiveFloatingNavBar(
                 .fillMaxWidth()
                 .height(64.dp),
             shape = NavBarOuterShape,
-            color = lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.16f),
+            color = cs.surfaceContainerHigh.copy(alpha = 0.94f),
             contentColor = cs.onSurface,
-            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.22f)),
-            tonalElevation = 4.dp
+            tonalElevation = 6.dp,
+            shadowElevation = 8.dp
         ) {
             BoxWithConstraints(
                 modifier = Modifier
@@ -618,17 +737,18 @@ fun ExpressiveFloatingNavBar(
             ) {
                 val slotWidth = maxWidth / destinations.size
                 val slotWidthPx = with(LocalDensity.current) { slotWidth.toPx() }
+                val maxIndex = (destinations.size - 1).coerceAtLeast(0).toFloat()
 
                 Surface(
                     modifier = Modifier
                         .graphicsLayer {
-                            translationX = slotWidthPx * animatedIndex
+                            val rawPos = pagerPosition?.invoke() ?: fallbackIndex
+                            translationX = slotWidthPx * rawPos.coerceIn(0f, maxIndex)
                         }
                         .width(slotWidth)
                         .fillMaxHeight(),
                     shape = NavBarInnerShape,
-                    color = cs.primaryContainer,
-                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.22f))
+                    color = cs.primaryContainer
                 ) {}
 
                 Row(modifier = Modifier.fillMaxSize()) {
@@ -636,34 +756,48 @@ fun ExpressiveFloatingNavBar(
                         val selected = idx == selectedIndex
                         val tint by animateColorAsState(
                             targetValue = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
-                            animationSpec = tween(180, easing = ExpressiveEase),
+                            animationSpec = ExpressiveEffectsSpring,
                             label = "nav_tint_$idx"
+                        )
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (selected) 1.1f else 1f,
+                            animationSpec = ExpressiveSpatialSpring,
+                            label = "nav_icon_scale_$idx"
                         )
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
                                 .clip(NavBarInnerShape)
-                                .clickable {
-                                    if (!selected) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSelect(idx)
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.Tab,
+                                    onClick = {
+                                        if (!selected) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelect(idx)
+                                        }
                                     }
-                                },
+                                ),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
                             Icon(
                                 imageVector = dest.icon,
-                                contentDescription = dest.label,
+                                contentDescription = null,
                                 tint = tint,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = dest.label,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = tint,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
