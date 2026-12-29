@@ -4,8 +4,6 @@
 
 **Локальный MTProto-прокси для Telegram на базе WebSocket и HTTP/2 с интерфейсом Material Design 3**
 
-`2.1 MB · Без VPN и root · Без аналитики · Подпись V2 + V3 · Открытый код`
-
 [![Android CI](https://github.com/requiemxdxd/android-tg-ws-proxy/actions/workflows/android-ci.yml/badge.svg)](https://github.com/requiemxdxd/android-tg-ws-proxy/actions/workflows/android-ci.yml)
 [![Release](https://img.shields.io/github/v/release/requiemxdxd/android-tg-ws-proxy?label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7)](https://github.com/requiemxdxd/android-tg-ws-proxy/releases)
 [![Android](https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
