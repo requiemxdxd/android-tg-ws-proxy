@@ -1,0 +1,14 @@
+TG WS Proxy runs a lightweight local MTProto bridge (127.0.0.1:1443) directly on your Android device and routes Telegram traffic over WebSocket and Cloudflare HTTP/2 tunnels — without creating a VPN interface and without touching traffic from other apps.
+
+The protocol core is compatible with Flowseal/tg-ws-proxy (v1.12.0) and is implemented in pure Kotlin + OkHttp HTTP/2 with no native libraries or external runtimes (~2.1 MB APK).
+
+Features:
+- Pure Kotlin core with isolated network and control thread pools (no Python, Rust, JNA, or .so binaries).
+- Dedicated Cloudflare HTTP/2 pool for media uploads and downloads, with frame coalescing and multi-domain load spreading.
+- Parallel background route probing (Plain TLS, TLS ClientHello Split: Record / SNI / 2B, port 80, and direct TCP) with Happy Eyeballs racing.
+- Automatic stall watchdogs, pool quarantine when direct WS is throttled, and seamless Wi-Fi / mobile handover.
+- Screen-aware idle sleep with no PARTIAL_WAKE_LOCK.
+- Optional Fake TLS (ee-secret) masking.
+- Quick Settings tile, optional start on boot, and MacroDroid / Tasker Broadcast Intents (START, STOP, TOGGLE, RESTART).
+- Route latency diagnostics, live logs with search and .txt export, Material 3 UI with Material You and 8 built-in palettes, adaptive tablet navigation, and themed launcher icon support (Android 13+).
+- Compatible with official Telegram, AyuGram, exteraGram, Nekogram, Cherrygram, Nagram, Nicegram, Forkgram, and any client supporting tg://proxy links.

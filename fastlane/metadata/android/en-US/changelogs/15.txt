@@ -1,0 +1,7 @@
+- Isolated ProxyDispatchers pools to eliminate full-app freezes under heavy load
+- Zero-thread throttling for stale-secret bad MTProto handshake loops
+- Fixed full resource cleanup on stop and rapid Stop -> Start race condition
+- Improved media stability (bulk upload threshold, calmer CF pool warmup, offline wakeup recovery)
+- API 24+ compatibility fix for Base64 fallback (Android Lint: 0 errors)
+- Dimmed light theme, stronger Material You contrast, concentric segmented controls, clean bottom nav bar shadow, and smoother animations
+- Added navigationBarsPadding, imePadding, and scrollable route diagnostics in bottom sheets
