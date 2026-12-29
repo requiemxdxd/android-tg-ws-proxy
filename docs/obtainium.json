@@ -1,0 +1,8 @@
+{
+  "id": "com.requiemsystems.tgwsproxy",
+  "url": "https://github.com/requiemxdxd/android-tg-ws-proxy",
+  "author": "requiemxdxd",
+  "name": "TG WS Proxy",
+  "preferredApkIndex": 0,
+  "additionalSettings": "{\"includePrereleases\":false,\"fallbackToOlderReleases\":true,\"filterReleaseTitlesByRegEx\":\"\",\"filterReleaseNotesByRegEx\":\"\",\"verifyLatestTag\":false,\"dontSortReleasesList\":false,\"useLatestAssetDateAsReleaseDate\":false,\"trackOnly\":false,\"versionExtractionRegEx\":\"\",\"matchGroupToUse\":\"\",\"versionDetection\":true,\"releaseDateAsVersion\":false,\"useVersionCodeAsOSVersion\":false,\"apkFilterRegEx\":\"TG-WS-Proxy-v.*-release\\\\.apk\",\"invertAPKFilter\":false,\"autoApkFilterByArch\":false,\"appName\":\"TG WS Proxy\",\"exemptFromBackgroundUpdates\":false,\"skipUpdateNotifications\":false,\"about\":\"Local MTProto WebSocket & HTTP/2 proxy for Telegram on Android (no VPN, pure Kotlin).\"}"
+}
